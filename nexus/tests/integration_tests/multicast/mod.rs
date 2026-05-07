@@ -23,6 +23,7 @@ use http::{Method, StatusCode};
 use slog::{debug, info, warn};
 use uuid::Uuid;
 
+use nexus_db_model::MemberParentRef;
 use nexus_db_queries::context::OpContext;
 use nexus_db_queries::db::fixed_data::silo::DEFAULT_SILO;
 use nexus_test_utils::http_testing::{AuthnMode, NexusRequest, RequestBuilder};
@@ -568,7 +569,7 @@ pub(crate) async fn wait_for_member_state(
     // `NotYet`, but treat any *other* observed state as a permanent failure.
     let check_member = || async {
         let members = list_multicast_group_members(client, group_name).await;
-        match members.iter().find(|m| m.instance_id == instance_id) {
+        match members.iter().find(|m| m.parent_id == instance_id) {
             Some(member) if member.state == expected_state_as_str => {
                 Ok(member.clone())
             }
@@ -644,7 +645,7 @@ pub(crate) async fn wait_for_members_state(
         let mut resolved = Vec::with_capacity(expected.len());
         for (instance_id, expected_state) in expected {
             let expected_str = expected_state.to_string();
-            match members.iter().find(|m| m.instance_id == *instance_id) {
+            match members.iter().find(|m| m.parent_id == *instance_id) {
                 Some(member) if member.state == expected_str => {
                     resolved.push(member.clone());
                 }
@@ -936,9 +937,9 @@ pub(crate) async fn verify_inventory_based_port_mapping(
 
     // Get the multicast member for this instance to find its external_group_id
     let members = datastore
-        .multicast_group_members_list_by_instance(
+        .multicast_group_members_list_by_parent(
             &opctx,
-            *instance_uuid,
+            MemberParentRef::Instance(*instance_uuid),
             &DataPageParams::max_page(),
         )
         .await

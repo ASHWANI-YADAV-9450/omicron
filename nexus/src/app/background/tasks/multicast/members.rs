@@ -115,7 +115,7 @@ use uuid::Uuid;
 
 use dpd_client::types::{BackplaneLink, Direction, LinkId, PortId, Rear};
 use nexus_db_model::{
-    DbTypedUuid, MulticastGroup, MulticastGroupMember,
+    DbTypedUuid, MemberParentRef, MulticastGroup, MulticastGroupMember,
     MulticastGroupMemberState, MulticastGroupState, Sled,
 };
 use nexus_db_queries::context::OpContext;
@@ -126,8 +126,8 @@ use nexus_types::deployment::SledFilter;
 use nexus_types::identity::{Asset, Resource};
 use omicron_common::api::external::{DataPageParams, InstanceState};
 use omicron_uuid_kinds::{
-    GenericUuid, InstanceUuid, MulticastGroupUuid, PropolisUuid, SledKind,
-    SledUuid,
+    GenericUuid, InstanceUuid, MulticastGroupUuid, ProbeUuid, PropolisUuid,
+    SledKind, SledUuid,
 };
 
 use super::{MulticastGroupReconciler, StateTransition, SwitchBackplanePort};
@@ -135,12 +135,14 @@ use crate::app::multicast::dataplane::MulticastDataplaneClient;
 use crate::app::multicast::sled::MulticastSledClient;
 use crate::app::multicast::switch_zone::MulticastSwitchZoneClient;
 
-/// Pre-fetched instance state for multicast reconciliation.
+/// Runtime state for a multicast group member's parent (instance or
+/// probe), as observed during a reconciliation pass.
+///
+/// Instance state is pre-fetched per pass into [`InstanceStateMap`].
+/// Probe state is fetched per row since probes are rare.
 #[derive(Clone, Copy, Debug, Default)]
-struct InstanceMulticastState {
-    /// Whether the instance is in a state that can receive multicast traffic.
+struct ParentRuntimeState {
     valid: bool,
-    /// Current sled hosting the VMM, if any.
     sled_id: Option<SledUuid>,
 }
 
@@ -159,7 +161,7 @@ struct MemberReconcileCtx<'a> {
 }
 
 /// Maps instance_id to pre-fetched multicast-relevant state.
-type InstanceStateMap = HashMap<Uuid, InstanceMulticastState>;
+type InstanceStateMap = HashMap<Uuid, ParentRuntimeState>;
 type MemberPortKey = (PortId, LinkId);
 
 /// Sled-to-port mapping for a single reconciliation pass.
@@ -225,59 +227,6 @@ struct SledIdUpdate {
     new: Option<DbTypedUuid<SledKind>>,
 }
 
-/// Trait for processing different types of multicast group members.
-trait MemberStateProcessor {
-    /// Process a member in "Joining" state.
-    async fn process_joining(
-        &self,
-        reconciler: &MulticastGroupReconciler,
-        ctx: &MemberReconcileCtx<'_>,
-    ) -> Result<StateTransition, anyhow::Error>;
-
-    /// Process a member in "Joined" state.
-    async fn process_joined(
-        &self,
-        reconciler: &MulticastGroupReconciler,
-        ctx: &MemberReconcileCtx<'_>,
-    ) -> Result<StateTransition, anyhow::Error>;
-
-    /// Process a member in "Left" state.
-    async fn process_left(
-        &self,
-        reconciler: &MulticastGroupReconciler,
-        ctx: &MemberReconcileCtx<'_>,
-    ) -> Result<StateTransition, anyhow::Error>;
-}
-
-/// Processor for instance-based multicast group members.
-struct InstanceMemberProcessor;
-
-impl MemberStateProcessor for InstanceMemberProcessor {
-    async fn process_joining(
-        &self,
-        reconciler: &MulticastGroupReconciler,
-        ctx: &MemberReconcileCtx<'_>,
-    ) -> Result<StateTransition, anyhow::Error> {
-        reconciler.handle_instance_joining(ctx).await
-    }
-
-    async fn process_joined(
-        &self,
-        reconciler: &MulticastGroupReconciler,
-        ctx: &MemberReconcileCtx<'_>,
-    ) -> Result<StateTransition, anyhow::Error> {
-        reconciler.handle_instance_joined(ctx).await
-    }
-
-    async fn process_left(
-        &self,
-        reconciler: &MulticastGroupReconciler,
-        ctx: &MemberReconcileCtx<'_>,
-    ) -> Result<StateTransition, anyhow::Error> {
-        reconciler.handle_instance_left(ctx).await
-    }
-}
-
 impl MulticastGroupReconciler {
     /// Group states that require member reconciliation processing.
     const RECONCILABLE_STATES: &'static [MulticastGroupState] = &[
@@ -301,16 +250,10 @@ impl MulticastGroupReconciler {
         // Get all groups that need member state processing ("Creating" and "Active")
         let groups = self.get_reconcilable_groups(opctx).await?;
 
-        // Build the reconciliation pass sled-to-port mapping once and share
-        // it across all members in this pass. Avoids per-member DDM RPCs
-        // and per-member inventory queries.
-        //
-        // A build failure (no DDM peers and no inventory yet) downgrades
-        // to an empty map: "Joining" → "Left" for stopped instances is a
-        // DB-only CAS that doesn't need a port lookup, so it still
-        // converges. Members that do need a port lookup (e.g. "Joining"
-        // → "Joined") fail their own processing this pass and retry on
-        // the next.
+        // Build the sled-to-port mapping once per pass and share it across
+        // members. A build failure (no DDM peers, no inventory yet)
+        // downgrades to an empty map. CAS-only transitions still converge.
+        // Members that need a port lookup fail this pass and retry next.
         let SledPortMap { sled_to_ports, ddm_inventory_drift: drift_count } =
             match self
                 .build_sled_port_map(
@@ -501,19 +444,29 @@ impl MulticastGroupReconciler {
                 .await;
         }
 
-        // For now, all members are instance-based, but this is where we'd
-        // dispatch to different processors for different member types
-        let processor = InstanceMemberProcessor;
+        // Dispatch on (parent_kind, state). Probe OPTE state is set up at
+        // probe-zone provisioning, so the probe path skips the sled-agent
+        // RPCs the instance path needs.
 
-        match member.state {
-            MulticastGroupMemberState::Joining => {
-                processor.process_joining(self, ctx).await
+        use MulticastGroupMemberState::{Joined, Joining, Left};
+        match (member.parent_ref(), member.state) {
+            (MemberParentRef::Instance(id), Joining) => {
+                self.handle_instance_joining(ctx, id).await
             }
-            MulticastGroupMemberState::Joined => {
-                processor.process_joined(self, ctx).await
+            (MemberParentRef::Instance(id), Joined) => {
+                self.handle_instance_joined(ctx, id).await
             }
-            MulticastGroupMemberState::Left => {
-                processor.process_left(self, ctx).await
+            (MemberParentRef::Instance(id), Left) => {
+                self.handle_instance_left(ctx, id).await
+            }
+            (MemberParentRef::Probe(id), Joining) => {
+                self.handle_probe_joining(ctx, id).await
+            }
+            (MemberParentRef::Probe(id), Joined) => {
+                self.handle_probe_joined(ctx, id).await
+            }
+            (MemberParentRef::Probe(_), Left) => {
+                self.handle_probe_left(ctx).await
             }
         }
     }
@@ -566,6 +519,7 @@ impl MulticastGroupReconciler {
     async fn handle_instance_joining(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
     ) -> Result<StateTransition, anyhow::Error> {
         let instance_state =
             self.get_instance_state_from_cache(ctx.instance_states, ctx.member);
@@ -573,6 +527,7 @@ impl MulticastGroupReconciler {
         let reconcile_res = self
             .execute_joining_reconciliation(
                 ctx,
+                instance_id,
                 instance_state.valid,
                 instance_state.sled_id,
             )
@@ -580,6 +535,7 @@ impl MulticastGroupReconciler {
 
         self.process_joining_reconcile_result(
             ctx,
+            instance_id,
             instance_state,
             reconcile_res,
         )
@@ -591,7 +547,7 @@ impl MulticastGroupReconciler {
         &self,
         instance_states: &InstanceStateMap,
         member: &MulticastGroupMember,
-    ) -> InstanceMulticastState {
+    ) -> ParentRuntimeState {
         instance_states.get(&member.parent_id).copied().unwrap_or_default()
     }
 
@@ -599,16 +555,17 @@ impl MulticastGroupReconciler {
     async fn execute_joining_reconciliation(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
         instance_valid: bool,
         current_sled_id: Option<SledUuid>,
     ) -> Result<ReconcileJoiningResult, anyhow::Error> {
         let current_sled_id_db = current_sled_id.map(|id| id.into());
 
         self.datastore
-            .multicast_group_member_reconcile_joining(
+            .multicast_group_member_reconcile_joining_for_parent(
                 ctx.opctx,
                 MulticastGroupUuid::from_untyped_uuid(ctx.group.id()),
-                InstanceUuid::from_untyped_uuid(ctx.member.parent_id),
+                MemberParentRef::Instance(instance_id),
                 instance_valid,
                 current_sled_id_db,
             )
@@ -620,7 +577,8 @@ impl MulticastGroupReconciler {
     async fn process_joining_reconcile_result(
         &self,
         ctx: &MemberReconcileCtx<'_>,
-        instance_state: InstanceMulticastState,
+        instance_id: InstanceUuid,
+        instance_state: ParentRuntimeState,
         reconcile_result: ReconcileJoiningResult,
     ) -> Result<StateTransition, anyhow::Error> {
         match reconcile_result.action {
@@ -631,6 +589,7 @@ impl MulticastGroupReconciler {
             ReconcileAction::UpdatedSledId { old, new } => {
                 self.handle_sled_id_updated(
                     ctx,
+                    instance_id,
                     instance_state,
                     SledIdUpdate { old, new },
                 )
@@ -638,7 +597,12 @@ impl MulticastGroupReconciler {
             }
 
             ReconcileAction::NotFound | ReconcileAction::NoChange => {
-                self.handle_no_change_or_not_found(ctx, instance_state).await
+                self.handle_no_change_or_not_found(
+                    ctx,
+                    instance_id,
+                    instance_state,
+                )
+                .await
             }
         }
     }
@@ -665,7 +629,8 @@ impl MulticastGroupReconciler {
     async fn handle_sled_id_updated(
         &self,
         ctx: &MemberReconcileCtx<'_>,
-        instance_state: InstanceMulticastState,
+        instance_id: InstanceUuid,
+        instance_state: ParentRuntimeState,
         sled_id_update: SledIdUpdate,
     ) -> Result<StateTransition, anyhow::Error> {
         trace!(
@@ -678,14 +643,15 @@ impl MulticastGroupReconciler {
             "instance_valid" => instance_state.valid
         );
 
-        self.try_complete_join_if_ready(ctx, instance_state).await
+        self.try_complete_join_if_ready(ctx, instance_id, instance_state).await
     }
 
     /// Handle the case where no changes were made or member was not found.
     async fn handle_no_change_or_not_found(
         &self,
         ctx: &MemberReconcileCtx<'_>,
-        instance_state: InstanceMulticastState,
+        instance_id: InstanceUuid,
+        instance_state: ParentRuntimeState,
     ) -> Result<StateTransition, anyhow::Error> {
         // Check if member is already in Joined state
         if ctx.member.state == MulticastGroupMemberState::Joined {
@@ -700,7 +666,7 @@ impl MulticastGroupReconciler {
         }
 
         // Try to complete the join if conditions are met
-        self.try_complete_join_if_ready(ctx, instance_state).await
+        self.try_complete_join_if_ready(ctx, instance_id, instance_state).await
     }
 
     fn is_ready_to_join(
@@ -714,10 +680,13 @@ impl MulticastGroupReconciler {
     async fn try_complete_join_if_ready(
         &self,
         ctx: &MemberReconcileCtx<'_>,
-        instance_state: InstanceMulticastState,
+        instance_id: InstanceUuid,
+        instance_state: ParentRuntimeState,
     ) -> Result<StateTransition, anyhow::Error> {
         if self.is_ready_to_join(ctx.group, instance_state.valid) {
-            let joined = self.complete_instance_member_join(ctx, None).await?;
+            let joined = self
+                .complete_instance_member_join(ctx, instance_id, None)
+                .await?;
             if joined {
                 Ok(StateTransition::StateChanged)
             } else {
@@ -741,6 +710,7 @@ impl MulticastGroupReconciler {
     async fn handle_instance_joined(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
     ) -> Result<StateTransition, anyhow::Error> {
         let instance_state = ctx
             .instance_states
@@ -749,16 +719,16 @@ impl MulticastGroupReconciler {
             .unwrap_or_default();
 
         match (instance_state.valid, instance_state.sled_id) {
-            (false, _) => self.handle_invalid_instance(ctx).await,
+            (false, _) => self.handle_invalid_instance(ctx, instance_id).await,
 
             (true, Some(sled_id))
                 if ctx.member.sled_id != Some(sled_id.into()) =>
             {
-                self.handle_sled_migration(ctx, sled_id).await
+                self.handle_sled_migration(ctx, instance_id, sled_id).await
             }
 
             (true, Some(_)) => {
-                self.verify_members(ctx).await?;
+                self.verify_members(ctx, instance_id).await?;
                 trace!(
                     ctx.opctx.log,
                     "member configuration verified, no changes needed";
@@ -768,7 +738,9 @@ impl MulticastGroupReconciler {
                 Ok(StateTransition::NoChange)
             }
 
-            (true, None) => self.handle_joined_without_sled(ctx).await,
+            (true, None) => {
+                self.handle_joined_without_sled(ctx, instance_id).await
+            }
         }
     }
 
@@ -776,6 +748,7 @@ impl MulticastGroupReconciler {
     async fn handle_invalid_instance(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
     ) -> Result<StateTransition, anyhow::Error> {
         let MemberReconcileCtx { opctx, group, member, sled_client, .. } = ctx;
         // Remove from dataplane first
@@ -810,10 +783,10 @@ impl MulticastGroupReconciler {
         // Update database state (atomically set "Left" and clear `sled_id`)
         let updated = self
             .datastore
-            .multicast_group_member_to_left_if_current(
+            .multicast_group_member_to_left_if_current_for_parent(
                 opctx,
                 MulticastGroupUuid::from_untyped_uuid(group.id()),
-                InstanceUuid::from_untyped_uuid(member.parent_id),
+                MemberParentRef::Instance(instance_id),
                 MulticastGroupMemberState::Joined,
             )
             .await
@@ -863,6 +836,7 @@ impl MulticastGroupReconciler {
     async fn handle_sled_migration(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
         new_sled_id: SledUuid,
     ) -> Result<StateTransition, anyhow::Error> {
         info!(
@@ -889,22 +863,16 @@ impl MulticastGroupReconciler {
             return Err(e);
         }
 
-        // Source-sled OPTE cleanup (M2P, forwarding, port subscription)
-        // is handled by VMM teardown: remove_propolis_zone ->
-        // release_opte_ports -> PortTicket::release_inner, which
-        // clears multicast subscriptions along with V2P and firewall
-        // rules.
-        //
-        // This is consistent with all other OPTE state. Nexus
-        // never explicitly calls sled-agent for source-sled cleanup
-        // after migration.
+        // Source-sled OPTE cleanup (M2P, forwarding, multicast subscription)
+        // is handled by VMM teardown via `release_opte_ports`. Nexus does
+        // not call sled-agent for source-sled cleanup after migration.
 
         // Update `sled_id` in database using CAS
         let updated = self
             .datastore
             .multicast_group_member_update_sled_id_if_current(
                 ctx.opctx,
-                InstanceUuid::from_untyped_uuid(ctx.member.parent_id),
+                instance_id,
                 ctx.member.sled_id,
                 Some(new_sled_id.into()),
             )
@@ -925,9 +893,12 @@ impl MulticastGroupReconciler {
             return Ok(StateTransition::NoChange);
         }
 
-        // Re-apply configuration on new sled. Pass `new_sled_id` explicitly
-        // because the in-memory member struct still has the old sled_id.
-        match self.complete_instance_member_join(ctx, Some(new_sled_id)).await {
+        // Pass `new_sled_id` explicitly because the in-memory member
+        // struct still has the old sled_id.
+        match self
+            .complete_instance_member_join(ctx, instance_id, Some(new_sled_id))
+            .await
+        {
             Ok(joined) => {
                 info!(
                     ctx.opctx.log,
@@ -961,10 +932,10 @@ impl MulticastGroupReconciler {
 
                 let updated = self
                     .datastore
-                    .multicast_group_member_set_state_if_current(
+                    .multicast_group_member_set_state_if_current_for_parent(
                         ctx.opctx,
                         MulticastGroupUuid::from_untyped_uuid(ctx.group.id()),
-                        InstanceUuid::from_untyped_uuid(ctx.member.parent_id),
+                        MemberParentRef::Instance(instance_id),
                         MulticastGroupMemberState::Joined,
                         MulticastGroupMemberState::Joining,
                     )
@@ -994,6 +965,7 @@ impl MulticastGroupReconciler {
     async fn handle_joined_without_sled(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
     ) -> Result<StateTransition, anyhow::Error> {
         let MemberReconcileCtx { opctx, group, member, .. } = ctx;
         warn!(
@@ -1016,10 +988,10 @@ impl MulticastGroupReconciler {
 
         let updated = self
             .datastore
-            .multicast_group_member_set_state_if_current(
+            .multicast_group_member_set_state_if_current_for_parent(
                 opctx,
                 MulticastGroupUuid::from_untyped_uuid(group.id()),
-                InstanceUuid::from_untyped_uuid(member.parent_id),
+                MemberParentRef::Instance(instance_id),
                 MulticastGroupMemberState::Joined,
                 MulticastGroupMemberState::Left,
             )
@@ -1056,8 +1028,9 @@ impl MulticastGroupReconciler {
     async fn handle_instance_left(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
     ) -> Result<StateTransition, anyhow::Error> {
-        let InstanceMulticastState {
+        let ParentRuntimeState {
             valid: instance_valid,
             sled_id: current_sled_id,
             ..
@@ -1112,10 +1085,141 @@ impl MulticastGroupReconciler {
         }
 
         if instance_valid && ctx.group.state == MulticastGroupState::Active {
-            return self.reactivate_left_member(ctx, current_sled_id).await;
+            return self
+                .reactivate_left_member(ctx, instance_id, current_sled_id)
+                .await;
         }
 
         Ok(StateTransition::NoChange)
+    }
+
+    /// Probe-side "Joining" handler.
+    ///
+    /// Drives the polymorphic `_for_parent` reconcile-CAS with the probe's
+    /// hosting sled read directly from `probe.sled`. The probe's OPTE
+    /// multicast subscription is set up at zone provisioning, so no
+    /// sled-agent RPC.
+    async fn handle_probe_joining(
+        &self,
+        ctx: &MemberReconcileCtx<'_>,
+        probe_id: ProbeUuid,
+    ) -> Result<StateTransition, anyhow::Error> {
+        let probe_state = self.lookup_probe_state(ctx.opctx, probe_id).await?;
+
+        let reconcile_res = self
+            .datastore
+            .multicast_group_member_reconcile_joining_for_parent(
+                ctx.opctx,
+                MulticastGroupUuid::from_untyped_uuid(ctx.group.id()),
+                MemberParentRef::Probe(probe_id),
+                probe_state.valid,
+                probe_state.sled_id.map(Into::into),
+            )
+            .await
+            .context("failed to reconcile probe member in 'Joining' state")?;
+
+        match reconcile_res.action {
+            ReconcileAction::TransitionedToLeft => {
+                info!(
+                    ctx.opctx.log,
+                    "multicast probe member 'Joining' → 'Left'";
+                    "member_id" => %ctx.member.id,
+                    "probe_id" => %ctx.member.parent_id,
+                    "group_id" => %ctx.group.id(),
+                    "reason" => "probe_not_valid_for_multicast",
+                );
+                Ok(StateTransition::StateChanged)
+            }
+            ReconcileAction::UpdatedSledId { .. }
+            | ReconcileAction::NotFound
+            | ReconcileAction::NoChange => {
+                if ctx.group.state == MulticastGroupState::Active
+                    && probe_state.valid
+                {
+                    let _ = self
+                        .datastore
+                        .multicast_group_member_set_state_if_current_for_parent(
+                            ctx.opctx,
+                            MulticastGroupUuid::from_untyped_uuid(
+                                ctx.group.id(),
+                            ),
+                            MemberParentRef::Probe(probe_id),
+                            MulticastGroupMemberState::Joining,
+                            MulticastGroupMemberState::Joined,
+                        )
+                        .await?;
+                    Ok(StateTransition::StateChanged)
+                } else {
+                    Ok(StateTransition::NoChange)
+                }
+            }
+        }
+    }
+
+    /// Probe-side "Joined" handler.
+    ///
+    /// Missing or invalid probe transitions the member to "Left".
+    /// Otherwise, noop (steady state).
+    async fn handle_probe_joined(
+        &self,
+        ctx: &MemberReconcileCtx<'_>,
+        probe_id: ProbeUuid,
+    ) -> Result<StateTransition, anyhow::Error> {
+        let probe_state = self.lookup_probe_state(ctx.opctx, probe_id).await?;
+
+        if !probe_state.valid {
+            self.datastore
+                .multicast_group_member_set_state_if_current_for_parent(
+                    ctx.opctx,
+                    MulticastGroupUuid::from_untyped_uuid(ctx.group.id()),
+                    MemberParentRef::Probe(probe_id),
+                    MulticastGroupMemberState::Joined,
+                    MulticastGroupMemberState::Left,
+                )
+                .await?;
+            return Ok(StateTransition::StateChanged);
+        }
+        Ok(StateTransition::NoChange)
+    }
+
+    /// Probe-specific handler for members in "Left" state.
+    ///
+    /// If the membership is soft-deleted, finish cleanup. Otherwise,
+    /// noop, as probes do not reactivate (membership is set at
+    /// probe-create time only).
+    async fn handle_probe_left(
+        &self,
+        ctx: &MemberReconcileCtx<'_>,
+    ) -> Result<StateTransition, anyhow::Error> {
+        if ctx.member.time_deleted.is_some() {
+            self.cleanup_deleted_member(ctx).await?;
+            return Ok(StateTransition::NeedsCleanup);
+        }
+        // Best-effort DPD cleanup, and idempotent on missing entries.
+        if let Err(e) = self.remove_member_from_dataplane(ctx).await {
+            warn!(
+                ctx.opctx.log,
+                "failed to clean up DPD state for 'Left' probe member";
+                "member_id" => %ctx.member.id,
+                "probe_id" => %ctx.member.parent_id,
+                "error" => ?e,
+            );
+        }
+        Ok(StateTransition::NoChange)
+    }
+
+    /// Per-row probe lookup state. Probes are rare, so there is no pre-pass
+    /// cache. The `valid` field reflects an active (not soft-deleted) probe row.
+    async fn lookup_probe_state(
+        &self,
+        opctx: &OpContext,
+        probe_id: ProbeUuid,
+    ) -> Result<ParentRuntimeState, anyhow::Error> {
+        let sled_id = self
+            .datastore
+            .probe_get_sled_for_multicast(opctx, probe_id)
+            .await?;
+        Ok(ParentRuntimeState { valid: sled_id.is_some(), sled_id })
     }
 
     /// Reactivate a member in "Left" state when instance becomes valid again.
@@ -1123,6 +1227,7 @@ impl MulticastGroupReconciler {
     async fn reactivate_left_member(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
         current_sled_id: Option<SledUuid>,
     ) -> Result<StateTransition, anyhow::Error> {
         let MemberReconcileCtx { opctx, group, member, .. } = ctx;
@@ -1137,10 +1242,10 @@ impl MulticastGroupReconciler {
 
         let updated = if let Some(sled_id) = current_sled_id {
             self.datastore
-                .multicast_group_member_left_to_joining_if_current(
+                .multicast_group_member_left_to_joining_if_current_for_parent(
                     opctx,
                     MulticastGroupUuid::from_untyped_uuid(group.id()),
-                    InstanceUuid::from_untyped_uuid(member.parent_id),
+                    MemberParentRef::Instance(instance_id),
                     sled_id.into(),
                 )
                 .await
@@ -1149,10 +1254,10 @@ impl MulticastGroupReconciler {
                 )?
         } else {
             self.datastore
-                .multicast_group_member_set_state_if_current(
+                .multicast_group_member_set_state_if_current_for_parent(
                     opctx,
                     MulticastGroupUuid::from_untyped_uuid(group.id()),
-                    InstanceUuid::from_untyped_uuid(member.parent_id),
+                    MemberParentRef::Instance(instance_id),
                     MulticastGroupMemberState::Left,
                     MulticastGroupMemberState::Joining,
                 )
@@ -1182,12 +1287,8 @@ impl MulticastGroupReconciler {
         Ok(StateTransition::StateChanged)
     }
 
-    /// Batch-fetch instance states for multiple members to avoid N+1 queries.
-    /// Returns a map of instance_id -> (is_valid_for_multicast, current_sled_id).
-    ///
-    /// - Batch-fetching all instance records in one query via the datastore
-    /// - Batch-fetching all VMM records in one query via the datastore
-    /// - Building the result map from the fetched data
+    /// Batch-fetch instance states for multiple members to avoid N+1
+    /// queries. Returns an [`InstanceStateMap`] keyed by `instance_id`.
     async fn batch_fetch_instance_states(
         &self,
         opctx: &OpContext,
@@ -1199,11 +1300,11 @@ impl MulticastGroupReconciler {
             return Ok(state_map);
         }
 
-        // Extract unique instance IDs
-        let instance_ids: Vec<InstanceUuid> = members
-            .iter()
-            .map(|m| InstanceUuid::from_untyped_uuid(m.parent_id))
-            .collect();
+        // Extract unique instance IDs. This drops any non-instance parents
+        // silently, while callers are expected to feed instance-parented
+        // members in.
+        let instance_ids: Vec<InstanceUuid> =
+            members.iter().filter_map(|m| m.instance_id()).collect();
 
         // Use datastore method to batch-fetch instance and VMM data
         let instance_vmm_data = self
@@ -1231,9 +1332,9 @@ impl MulticastGroupReconciler {
                     SledUuid::from_untyped_uuid(vmm.sled_id.into_untyped_uuid())
                 });
 
-                InstanceMulticastState { valid, sled_id }
+                ParentRuntimeState { valid, sled_id }
             } else {
-                InstanceMulticastState::default()
+                ParentRuntimeState::default()
             };
 
             (member.parent_id, state)
@@ -1256,6 +1357,7 @@ impl MulticastGroupReconciler {
     async fn lookup_and_update_member_sled_id(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
     ) -> Result<Option<DbTypedUuid<SledKind>>, anyhow::Error> {
         let MemberReconcileCtx { opctx, member, .. } = ctx;
         debug!(
@@ -1263,8 +1365,6 @@ impl MulticastGroupReconciler {
             "member has no sled_id, attempting to look up instance sled";
             "member" => ?member
         );
-
-        let instance_id = InstanceUuid::from_untyped_uuid(member.parent_id);
 
         // Try to get instance state
         let instance_state = match self
@@ -1325,7 +1425,7 @@ impl MulticastGroupReconciler {
                 self.datastore
                     .multicast_group_member_update_sled_id(
                         opctx,
-                        InstanceUuid::from_untyped_uuid(member.parent_id),
+                        instance_id,
                         Some(sled_id.into()),
                     )
                     .await
@@ -1344,19 +1444,14 @@ impl MulticastGroupReconciler {
         }
     }
 
-    /// Complete a member join by configuring the dataplane and subscribing
-    /// the VMM.
-    ///
-    /// When `sled_id_override` is provided (e.g., during migration), it
-    /// is used instead of the potentially stale `member.sled_id`.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(true)` when the join completed successfully. `Ok(false)` when no
-    /// sled was available and the operation was a noop.
+    /// Configure the dataplane and subscribe the VMM. `sled_id_override`
+    /// takes precedence over the potentially stale `member.sled_id` (used
+    /// during migration). Returns `Ok(false)` when no sled is available
+    /// (noop).
     async fn complete_instance_member_join(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
         sled_id_override: Option<SledUuid>,
     ) -> Result<bool, anyhow::Error> {
         debug!(
@@ -1373,7 +1468,7 @@ impl MulticastGroupReconciler {
         {
             id
         } else if let Some(id) =
-            self.lookup_and_update_member_sled_id(ctx).await?
+            self.lookup_and_update_member_sled_id(ctx, instance_id).await?
         {
             id.into()
         } else {
@@ -1389,10 +1484,10 @@ impl MulticastGroupReconciler {
         if ctx.member.state != MulticastGroupMemberState::Joined {
             let updated = self
                 .datastore
-                .multicast_group_member_set_state_if_current(
+                .multicast_group_member_set_state_if_current_for_parent(
                     ctx.opctx,
                     MulticastGroupUuid::from_untyped_uuid(ctx.group.id()),
-                    InstanceUuid::from_untyped_uuid(ctx.member.parent_id),
+                    MemberParentRef::Instance(instance_id),
                     MulticastGroupMemberState::Joining,
                     MulticastGroupMemberState::Joined,
                 )
@@ -1414,18 +1509,13 @@ impl MulticastGroupReconciler {
             }
         }
 
-        // Propagate M2P mappings and forwarding entries to all sleds.
-        //
-        // At this point, the member is now "Joined" in the database, so propagate
-        // includes this sled in forwarding next-hops. If propagation or
-        // subscribe fails below, the member remains "Joined" with incomplete
-        // sled state. The reconciler's next pass converges via
-        // `handle_instance_joined` -> `verify_members`.
-        //
-        // Propagation failures are best-effort since the reconciler will
-        // re-converge all sleds on the next cycle. Subscribe failures
-        // below are treated as hard errors because the VMM cannot
-        // receive traffic without an OPTE port subscription.
+        // Propagate M2P mappings and forwarding entries to all sleds. The
+        // member is already "Joined" in the database, so propagation
+        // includes this sled in forwarding next-hops. Propagation failure
+        // is best-effort, since the next reconciler pass re-converges via
+        // `verify_members`. The subscribe call below is a hard error
+        // because the VMM cannot receive traffic without the OPTE port
+        // subscription.
         if let Err(e) = ctx
             .sled_client
             .propagate_m2p_and_forwarding(ctx.opctx, ctx.group)
@@ -1544,11 +1634,8 @@ impl MulticastGroupReconciler {
     /// Multicast underlay membership is keyed by (port, link), not by
     /// member: the DPD member table tracks one entry per
     /// (group, port_id, link_id), so multiple members sharing a rear
-    /// port collapse to one entry per group.
-    ///
-    /// Compute the union of active rear ports across other "Joined" members
-    /// in the group and skip any port still in use, so that removing one
-    /// member does not tear down forwarding for siblings on the same sled.
+    /// port collapse to one entry per group. Removal must skip any port
+    /// still claimed by another "Joined" member in the group.
     async fn remove_from_known_ports(
         &self,
         ctx: &MemberReconcileCtx<'_>,
@@ -1950,6 +2037,7 @@ impl MulticastGroupReconciler {
     async fn verify_members(
         &self,
         ctx: &MemberReconcileCtx<'_>,
+        instance_id: InstanceUuid,
     ) -> Result<(), anyhow::Error> {
         let MemberReconcileCtx {
             opctx,
@@ -2012,10 +2100,10 @@ impl MulticastGroupReconciler {
                 // Best effort removal on verification
                 let _ = self.remove_member_from_dataplane(ctx).await;
 
-                // Unsubscribe the instance before the CAS clears sled_id;
-                // otherwise, the OPTE subscription is stranded with no
-                // way to identify the sled on later passes. Best-effort
-                // since the VMM may already be torn down.
+                // Unsubscribe the instance before the CAS clears sled_id,
+                // otherwise the OPTE subscription is stranded with no way
+                // to identify the sled on later passes. Best-effort, since
+                // the VMM may already be torn down.
                 if let Err(e) = sled_client
                     .unsubscribe_instance(opctx, group, member, sled_id.into())
                     .await
@@ -2031,10 +2119,10 @@ impl MulticastGroupReconciler {
 
                 let updated = self
                     .datastore
-                    .multicast_group_member_to_left_if_current(
+                    .multicast_group_member_to_left_if_current_for_parent(
                         opctx,
                         MulticastGroupUuid::from_untyped_uuid(group.id()),
-                        InstanceUuid::from_untyped_uuid(member.parent_id),
+                        MemberParentRef::Instance(instance_id),
                         MulticastGroupMemberState::Joined,
                     )
                     .await
@@ -2213,10 +2301,10 @@ impl MulticastGroupReconciler {
             }
         }
 
-        // Ensure the instance subscription is in place. Sled-agent resolves
-        // the active VMM under its per-instance state lock, which keeps this
-        // call correct across live-migration propolis_id changes when the
-        // sled_id stays the same. The call is idempotent.
+        // Ensure the instance subscription is in place ~ idempotent.
+        // Sled-agent resolves the active VMM under its per-instance lock,
+        // so this is safe across live-migration `propolis_id` changes
+        // when `sled_id` stays the same.
         if let Err(e) = sled_client
             .subscribe_instance(opctx, group, member, sled_id.into())
             .await
@@ -2274,9 +2362,9 @@ impl MulticastGroupReconciler {
     /// are removed. This function checks "Active" groups for any that have no
     /// active members and marks them for deletion.
     ///
-    /// This handles the case where instance deletion causes members to be
-    /// soft-deleted (via `multicast_group_members_mark_for_removal`), and after
-    /// the member cleanup removes those records, the group becomes empty.
+    /// Triggered after parent (instance or probe) deletion drains the
+    /// membership: members are soft-deleted, cleanup removes them, and
+    /// the group ends up empty.
     ///
     /// The underlying datastore method uses an atomic NOT EXISTS guard to
     /// prevent race conditions where a concurrent join could create a member
@@ -2416,11 +2504,9 @@ impl MulticastGroupReconciler {
         dataplane_client: &MulticastDataplaneClient,
         switch_zone_client: Option<&MulticastSwitchZoneClient>,
     ) -> Result<SledPortMap, anyhow::Error> {
-        // Fetch DPD's backplane map once per reconciliation pass. It accounts
-        // for the enumeration of valid PortId values (regardless of how
-        // a peer's `if_name` ~ interface name ~ is shaped), so we use it to
-        // cross-validate parsed DDM peers and to ground the inventory
-        // fallback's slot lookups.
+        // Fetch DPD's backplane map once per pass. Used to cross-validate
+        // parsed DDM `if_name` entries and to ground the inventory
+        // fallback's `sp_slot` lookups.
         let backplane_map =
             self.fetch_backplane_map(opctx, dataplane_client).await?;
 
@@ -2435,10 +2521,10 @@ impl MulticastGroupReconciler {
         // Prefer DDM: it reflects live peer status (link state, cable
         // up/down). Inventory is a periodic collection snapshot and can
         // lag actual topology. DDM may also be partial (a flapping link
-        // can drop a sled out of peers temporarily, or test/sim
-        // populates DDM from an earlier inventory snapshot); when it
-        // is, fill gaps from inventory rather than treat the partial
-        // result as authoritative.
+        // can drop a sled out of peers temporarily, or test/sim populates
+        // DDM from an earlier inventory snapshot). When it is partial,
+        // fill gaps from inventory rather than treat the partial result
+        // as authoritative.
         let mut mappings = match switch_zone_client {
             Some(switch_zone_client) => self
                 .fetch_sled_mapping_from_ddm(
@@ -2481,14 +2567,11 @@ impl MulticastGroupReconciler {
                 .await
             {
                 Ok(inventory_map) => {
-                    // Surface inventory-vs-DDM drift signals before
-                    // merging. (a) DDM-only: DDM lists a sled missing
-                    // from the latest inventory collection, typical
-                    // when inventory hasn't caught up to a
-                    // freshly-attached sled. (b) Disagreement: both
-                    // have the sled but with different port info; DDM
-                    // wins (live state), but the inventory lag is
-                    // worth flagging.
+                    // Surface inventory-vs-DDM drift before merging.
+                    // DDM-only sleds usually mean inventory hasn't caught
+                    // up to a freshly-attached sled. Port-info
+                    // disagreement is resolved in DDM's favor (live
+                    // state), but the inventory lag is worth flagging.
                     //
                     // TODO: surface this drift as an observability
                     // signal rather than reconciliation pass logs.
@@ -2666,11 +2749,11 @@ impl MulticastGroupReconciler {
     /// Joins active DDM peers (by IPv6 address) against the in-service
     /// sled list and parses each peer's `tfport<port_id>_<link>`
     /// interface name into a [`SwitchBackplanePort`]. Any DPD port
-    /// variant (rear, qsfp, ...) is supported. Direction is derived
-    /// from the port kind. Parsed `PortId`s are cross-validated against
-    /// the DPD backplane map: peers whose port is unknown to DPD are
-    /// dropped, so the prefix shape (`tfport`) is just a tokenizer and
-    /// correctness rides on DPD's authoritative port enumeration.
+    /// variant (rear, qsfp, ...) is supported. Direction is derived from
+    /// the port kind. Parsed `PortId`s are cross-validated against the
+    /// DPD backplane map: peers whose port is unknown to DPD are dropped.
+    /// The `tfport` prefix is just a tokenizer. DPD is authoritative for
+    /// which ports actually exist.
     async fn fetch_sled_mapping_from_ddm(
         &self,
         opctx: &OpContext,

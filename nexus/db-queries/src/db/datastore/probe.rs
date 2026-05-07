@@ -12,14 +12,18 @@ use crate::db::pagination::Paginator;
 use crate::db::pagination::paginated;
 use async_bb8_diesel::AsyncRunQueryDsl;
 use chrono::Utc;
+use diesel::BoolExpressionMethods as _;
 use diesel::JoinOnDsl as _;
 use diesel::NullableExpressionMethods as _;
+use diesel::OptionalExtension as _;
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
 use nexus_db_errors::ErrorHandler;
 use nexus_db_errors::public_error_from_diesel;
 use nexus_db_lookup::LookupPath;
 use nexus_db_model::IncompleteNetworkInterface;
 use nexus_db_model::IpVersion;
+use nexus_db_model::MulticastGroupMemberParentKind;
+use nexus_db_model::MulticastGroupMemberState;
 use nexus_db_model::Probe;
 use nexus_db_model::VpcSubnet;
 use nexus_types::external_api::instance::PrivateIpStackCreate;
@@ -41,6 +45,7 @@ use omicron_uuid_kinds::SledUuid;
 use ref_cast::RefCast;
 use sled_agent_client::types::ProbeCreate;
 use sled_agent_types::inventory::NetworkInterface;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 impl super::DataStore {
@@ -159,6 +164,42 @@ impl super::DataStore {
             interface,
             external_ips,
         })
+    }
+
+    /// Look up the hosting sled for a probe.
+    ///
+    /// Returns `Some(sled_id)` when the probe exists and is not
+    /// soft-deleted, `None` otherwise. Probes carry `sled` directly on
+    /// the row, so a single scalar lookup is sufficient (no VMM
+    /// indirection like instances).
+    ///
+    /// This is used by the multicast RPW reconciler to advance probe-typed
+    /// members through the membership state machine without having to re-run
+    /// authz on each pass.
+    pub async fn probe_get_sled_for_multicast(
+        &self,
+        opctx: &OpContext,
+        probe_id: ProbeUuid,
+    ) -> Result<Option<SledUuid>, omicron_common::api::external::Error> {
+        use nexus_db_schema::schema::probe::dsl;
+
+        let sled = dsl::probe
+            .filter(dsl::id.eq(probe_id.into_untyped_uuid()))
+            .filter(dsl::time_deleted.is_null())
+            .select(dsl::sled)
+            .first_async::<Uuid>(
+                &*self.pool_connection_authorized(opctx).await?,
+            )
+            .await
+            .optional()
+            .map_err(|e| {
+                nexus_db_errors::public_error_from_diesel(
+                    e,
+                    nexus_db_errors::ErrorHandler::Server,
+                )
+            })?;
+
+        Ok(sled.map(SledUuid::from_untyped_uuid))
     }
 
     /// Get information about a particular probe given its name or id.
@@ -328,6 +369,8 @@ impl super::DataStore {
             external_ip, network_interface, probe, vpc, vpc_subnet,
         };
 
+        let conn = self.pool_connection_authorized(opctx).await?;
+
         // TODO-correctness: This inner join below assumes exactly one external
         // IP for each probe. That's true today because of how we specify the
         // create-params in the external API. That has one IP Pool, and we
@@ -338,89 +381,144 @@ impl super::DataStore {
         // In that case, we'd get rows like:
         //
         // probe_id, vpc stuff, vpc_subnet stuff, [eip0, eip1, ...]
-        paginated(probe::dsl::probe, probe::dsl::id, pagparams)
-            .inner_join(
-                external_ip::dsl::external_ip
-                    .on(external_ip::dsl::parent_id
-                        .eq(probe::dsl::id.nullable())),
+        let mut probes: Vec<ProbeCreate> =
+            paginated(probe::dsl::probe, probe::dsl::id, pagparams)
+                .inner_join(external_ip::dsl::external_ip.on(
+                    external_ip::dsl::parent_id.eq(probe::dsl::id.nullable()),
+                ))
+                .inner_join(
+                    network_interface::dsl::network_interface
+                        .on(network_interface::dsl::parent_id
+                            .eq(probe::dsl::id)),
+                )
+                .inner_join(vpc_subnet::dsl::vpc_subnet.on(
+                    vpc_subnet::dsl::id.eq(network_interface::dsl::subnet_id),
+                ))
+                .inner_join(
+                    vpc::dsl::vpc.on(vpc::dsl::id.eq(vpc_subnet::dsl::vpc_id)),
+                )
+                .filter(probe::dsl::sled.eq(sled_id.into_untyped_uuid()))
+                .filter(probe::dsl::time_deleted.is_null())
+                .filter(external_ip::dsl::time_deleted.is_null())
+                .filter(network_interface::dsl::time_deleted.is_null())
+                .filter(vpc_subnet::dsl::time_deleted.is_null())
+                .filter(vpc::dsl::time_deleted.is_null())
+                .select((
+                    probe::dsl::id,
+                    external_ip::dsl::ip,
+                    external_ip::dsl::first_port,
+                    external_ip::dsl::last_port,
+                    external_ip::dsl::kind,
+                    nexus_db_model::NetworkInterface::as_select(),
+                    vpc_subnet::dsl::ipv4_block,
+                    vpc_subnet::dsl::ipv6_block,
+                    vpc::dsl::vni,
+                ))
+                .get_results_async::<(
+                    Uuid,
+                    ipnetwork::IpNetwork,
+                    nexus_db_model::SqlU16,
+                    nexus_db_model::SqlU16,
+                    nexus_db_model::IpKind,
+                    nexus_db_model::NetworkInterface,
+                    nexus_db_model::Ipv4Net,
+                    nexus_db_model::Ipv6Net,
+                    nexus_db_model::Vni,
+                )>(&*conn)
+                .await
+                .map_err(|e| public_error_from_diesel(e, ErrorHandler::Server))
+                .and_then(|rows| {
+                    rows.into_iter()
+                        .map(
+                            |(
+                                probe_id,
+                                ip,
+                                first_port,
+                                last_port,
+                                kind,
+                                nic,
+                                ipv4_block,
+                                ipv6_block,
+                                vni,
+                            )| {
+                                let kind = db_ip_kind_to_sled(kind);
+                                let external_ips = vec![
+                                    sled_agent_client::types::ExternalIp {
+                                        first_port: first_port.into(),
+                                        ip: ip.ip(),
+                                        kind,
+                                        last_port: last_port.into(),
+                                    },
+                                ];
+                                let interface = NetworkInterface {
+                                    vni: vni.0,
+                                    ..nic.into_internal(
+                                        *ipv4_block,
+                                        *ipv6_block,
+                                    )?
+                                };
+                                Ok(ProbeCreate {
+                                    id: ProbeUuid::from_untyped_uuid(probe_id),
+                                    external_ips,
+                                    interface,
+                                    multicast_groups: Vec::new(),
+                                })
+                            },
+                        )
+                        .collect::<Result<_, _>>()
+                })?;
+
+        if probes.is_empty() {
+            return Ok(probes);
+        }
+
+        // Backfill `multicast_groups` for this page with a single batched
+        // lookup against `multicast_group_member`, avoiding per-probe N+1
+        // queries. Membership rows carry `multicast_ip` and `source_ips`
+        // directly, so no join against `multicast_group` is required to
+        // build the sled-agent wire type.
+        use nexus_db_schema::schema::multicast_group_member::dsl as mgm;
+
+        let probe_ids: Vec<Uuid> =
+            probes.iter().map(|p| p.id.into_untyped_uuid()).collect();
+
+        let memberships: Vec<(
+            Uuid,
+            ipnetwork::IpNetwork,
+            Vec<ipnetwork::IpNetwork>,
+        )> = mgm::multicast_group_member
+            .filter(mgm::parent_id.eq_any(probe_ids))
+            .filter(mgm::parent_kind.eq(MulticastGroupMemberParentKind::Probe))
+            .filter(mgm::time_deleted.is_null())
+            .filter(
+                mgm::state
+                    .eq(MulticastGroupMemberState::Joining)
+                    .or(mgm::state.eq(MulticastGroupMemberState::Joined)),
             )
-            .inner_join(
-                network_interface::dsl::network_interface
-                    .on(network_interface::dsl::parent_id.eq(probe::dsl::id)),
-            )
-            .inner_join(
-                vpc_subnet::dsl::vpc_subnet
-                    .on(vpc_subnet::dsl::id
-                        .eq(network_interface::dsl::subnet_id)),
-            )
-            .inner_join(
-                vpc::dsl::vpc.on(vpc::dsl::id.eq(vpc_subnet::dsl::vpc_id)),
-            )
-            .filter(probe::dsl::sled.eq(sled_id.into_untyped_uuid()))
-            .filter(probe::dsl::time_deleted.is_null())
-            .filter(external_ip::dsl::time_deleted.is_null())
-            .filter(network_interface::dsl::time_deleted.is_null())
-            .filter(vpc_subnet::dsl::time_deleted.is_null())
-            .filter(vpc::dsl::time_deleted.is_null())
-            .select((
-                probe::dsl::id,
-                external_ip::dsl::ip,
-                external_ip::dsl::first_port,
-                external_ip::dsl::last_port,
-                external_ip::dsl::kind,
-                nexus_db_model::NetworkInterface::as_select(),
-                vpc_subnet::dsl::ipv4_block,
-                vpc_subnet::dsl::ipv6_block,
-                vpc::dsl::vni,
-            ))
-            .get_results_async::<(
-                Uuid,
-                ipnetwork::IpNetwork,
-                nexus_db_model::SqlU16,
-                nexus_db_model::SqlU16,
-                nexus_db_model::IpKind,
-                nexus_db_model::NetworkInterface,
-                nexus_db_model::Ipv4Net,
-                nexus_db_model::Ipv6Net,
-                nexus_db_model::Vni,
-            )>(&*self.pool_connection_authorized(opctx).await?)
+            .select((mgm::parent_id, mgm::multicast_ip, mgm::source_ips))
+            .get_results_async(&*conn)
             .await
-            .map_err(|e| public_error_from_diesel(e, ErrorHandler::Server))
-            .and_then(|rows| {
-                rows.into_iter()
-                    .map(
-                        |(
-                            probe_id,
-                            ip,
-                            first_port,
-                            last_port,
-                            kind,
-                            nic,
-                            ipv4_block,
-                            ipv6_block,
-                            vni,
-                        )| {
-                            let kind = db_ip_kind_to_sled(kind);
-                            let external_ips =
-                                vec![sled_agent_client::types::ExternalIp {
-                                    first_port: first_port.into(),
-                                    ip: ip.ip(),
-                                    kind,
-                                    last_port: last_port.into(),
-                                }];
-                            let interface = NetworkInterface {
-                                vni: vni.0,
-                                ..nic.into_internal(*ipv4_block, *ipv6_block)?
-                            };
-                            Ok(ProbeCreate {
-                                id: ProbeUuid::from_untyped_uuid(probe_id),
-                                external_ips,
-                                interface,
-                            })
-                        },
-                    )
-                    .collect::<Result<_, _>>()
-            })
+            .map_err(|e| public_error_from_diesel(e, ErrorHandler::Server))?;
+
+        let mut by_probe: HashMap<
+            Uuid,
+            Vec<sled_agent_client::types::InstanceMulticastMembership>,
+        > = HashMap::new();
+        for (parent_id, group_ip, source_ips) in memberships {
+            by_probe.entry(parent_id).or_default().push(
+                sled_agent_client::types::InstanceMulticastMembership {
+                    group_ip: group_ip.ip(),
+                    sources: source_ips.into_iter().map(|s| s.ip()).collect(),
+                },
+            );
+        }
+
+        for probe in probes.iter_mut() {
+            probe.multicast_groups =
+                by_probe.remove(probe.id.as_untyped_uuid()).unwrap_or_default();
+        }
+
+        Ok(probes)
     }
 
     /// Remove a probe from the data store.

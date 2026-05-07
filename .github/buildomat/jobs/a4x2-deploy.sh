@@ -207,6 +207,9 @@ NO_COLOR=1 pfexec ./commtest \
     --ip-pool-end 198.51.100.70 \
     --icmp-loss-tolerance 500 \
     --test-duration 200s \
-    --packet-rate 10
+    --packet-rate 10 \
+    --mcast-group-ip 239.100.0.1 \
+    --mcast-pool-begin 239.100.0.0 \
+    --mcast-pool-end 239.100.0.255
 
 cp connectivity-report.json /out/
