@@ -369,7 +369,6 @@ mod tests {
     use super::*;
     use crate::latest::early_networking::InvalidIpAddrError;
     use oxnet::Ipv4Net;
-    use proptest::prelude::*;
     use serde::{Deserialize, Serialize};
     use std::net::Ipv4Addr;
     use test_strategy::proptest;

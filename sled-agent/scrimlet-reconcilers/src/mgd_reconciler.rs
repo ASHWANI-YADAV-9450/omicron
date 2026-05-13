@@ -11,15 +11,24 @@ use crate::switch_zone_slot::ThisSledSwitchSlot;
 use mg_admin_client::Client;
 use sled_agent_types::system_networking::SystemNetworkingConfig;
 use slog::Logger;
+use slog::info;
 use std::time::Duration;
 
+mod bfd_reconciler;
+mod bgp_reconciler;
 mod static_route_reconciler;
 
+pub use bfd_reconciler::MgdBfdOperationFailure;
+pub use bfd_reconciler::MgdBfdReconcilerStatus;
+pub use bgp_reconciler::MgdBgpReconcilerApplyResult;
+pub use bgp_reconciler::MgdBgpReconcilerStatus;
 pub use static_route_reconciler::MgdStaticRouteReconcilerStatus;
 
 #[derive(Debug, Clone)]
 pub struct MgdReconcilerStatus {
     pub static_routes_status: MgdStaticRouteReconcilerStatus,
+    pub bgp_status: MgdBgpReconcilerStatus,
+    pub bfd_status: MgdBfdReconcilerStatus,
 }
 
 impl slog::KV for MgdReconcilerStatus {
@@ -28,8 +37,10 @@ impl slog::KV for MgdReconcilerStatus {
         record: &slog::Record<'_>,
         serializer: &mut dyn slog::Serializer,
     ) -> slog::Result {
-        let Self { static_routes_status } = self;
+        let Self { static_routes_status, bgp_status, bfd_status } = self;
         static_routes_status.serialize(record, serializer)?;
+        bgp_status.serialize(record, serializer)?;
+        bfd_status.serialize(record, serializer)?;
         Ok(())
     }
 }
@@ -67,6 +78,29 @@ impl Reconciler for MgdReconciler {
         )
         .await;
 
-        MgdReconcilerStatus { static_routes_status }
+        let bgp_status = bgp_reconciler::reconcile(
+            &self.client,
+            &system_networking_config.rack_network_config,
+            self.switch_slot,
+            log,
+        )
+        .await;
+
+        let bfd_status = bfd_reconciler::reconcile(
+            &self.client,
+            &system_networking_config.rack_network_config,
+            self.switch_slot,
+            log,
+        )
+        .await;
+
+        info!(
+            log, "mgd reconciliation completed";
+            &static_routes_status,
+            &bgp_status,
+            &bfd_status,
+        );
+
+        MgdReconcilerStatus { static_routes_status, bgp_status, bfd_status }
     }
 }
