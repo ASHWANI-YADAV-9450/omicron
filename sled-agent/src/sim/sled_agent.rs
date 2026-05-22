@@ -61,8 +61,8 @@ use sled_agent_types::instance::{
 };
 use sled_agent_types::inventory::{
     ConfigReconcilerInventory, ConfigReconcilerInventoryResult,
-    ConfigReconcilerInventoryStatus, HostPhase2DesiredSlots, Inventory,
-    InventoryDataset, InventoryDisk, InventoryZpool,
+    ConfigReconcilerInventoryStatus, FmdInventory, HostPhase2DesiredSlots,
+    Inventory, InventoryDataset, InventoryDisk, InventoryZpool,
     OmicronFileSourceResolverInventory, OmicronSledConfig, OmicronZonesConfig,
     SingleMeasurementInventory, SledRole, ZpoolHealth,
 };
@@ -111,9 +111,9 @@ pub struct SledAgent {
     /// subnets attached to instances.
     pub attached_subnets:
         Mutex<HashMap<PropolisUuid, IdOrdMap<AttachedSubnet>>>,
-    /// multicast group memberships, keyed by instance.
+    /// multicast group memberships, keyed by VMM (propolis).
     pub instance_multicast_groups:
-        Mutex<HashMap<InstanceUuid, HashSet<InstanceMulticastMembership>>>,
+        Mutex<HashMap<PropolisUuid, HashSet<InstanceMulticastMembership>>>,
     pub vpc_routes: Mutex<HashMap<RouterId, RouteSet>>,
     config: Config,
     fake_zones: Mutex<OmicronZonesConfig>,
@@ -160,7 +160,7 @@ impl SledAgent {
                 },
                 // TODO-correctness Can we fill this in for the simulated
                 // sled-agent?
-                service_zone_nat_entries: None,
+                blueprint_external_networking_config: None,
             })
             .serialize_to_bootstore_with_generation(0),
         );
@@ -859,23 +859,23 @@ impl SledAgent {
         Ok(())
     }
 
-    pub async fn instance_join_multicast_group(
+    pub async fn vmm_join_multicast_group(
         &self,
-        instance_id: InstanceUuid,
+        propolis_id: PropolisUuid,
         membership: &InstanceMulticastMembership,
     ) -> Result<(), Error> {
         let mut groups = self.instance_multicast_groups.lock().unwrap();
-        groups.entry(instance_id).or_default().insert(membership.clone());
+        groups.entry(propolis_id).or_default().insert(membership.clone());
         Ok(())
     }
 
-    pub async fn instance_leave_multicast_group(
+    pub async fn vmm_leave_multicast_group(
         &self,
-        instance_id: InstanceUuid,
+        propolis_id: PropolisUuid,
         membership: &InstanceMulticastMembership,
     ) -> Result<(), Error> {
         let mut groups = self.instance_multicast_groups.lock().unwrap();
-        groups.entry(instance_id).or_default().remove(membership);
+        groups.entry(propolis_id).or_default().remove(membership);
         Ok(())
     }
 
@@ -1036,6 +1036,7 @@ impl SledAgent {
             ),
             smf_services_enabled_not_online,
             reference_measurements,
+            fmd: Ok(FmdInventory::default()),
         })
     }
 

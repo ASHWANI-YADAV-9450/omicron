@@ -26,7 +26,7 @@ use mg_admin_client::types::{
     MulticastRouteKeyV4, MulticastRouteKeyV6, StaticMulticastRouteInput,
 };
 use omicron_common::address::{DDMD_PORT, MGD_PORT};
-use omicron_ddm_admin_client::types::PeerInfo;
+use omicron_ddm_admin_client::PeerInfo;
 
 use crate::app::switch_zone_targets;
 

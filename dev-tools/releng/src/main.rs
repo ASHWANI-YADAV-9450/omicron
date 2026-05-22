@@ -91,7 +91,7 @@ const TUF_PACKAGES: [&PackageName; 12] = [
     &PackageName::new_const("probe"),
 ];
 
-const HELIOS_PKGREPO: &str = "https://pkg.oxide.computer/helios/2/dev/";
+const HELIOS_PKGREPO: &str = "https://pkg.oxide.computer/helios/3/dev/";
 const HELIOS_REPO: &str = "https://github.com/oxidecomputer/helios.git";
 
 static WORKSPACE_DIR: LazyLock<Utf8PathBuf> = LazyLock::new(|| {
@@ -158,7 +158,7 @@ struct Args {
     #[clap(long)]
     extra_manifest: Option<Utf8PathBuf>,
 
-    /// Extra helios-dev origin to be passed along to helios-build
+    /// Extra helios origin to be passed along to helios-build
     #[clap(long)]
     extra_origin: Option<String>,
 
@@ -684,20 +684,16 @@ async fn main() -> Result<()> {
         if !args.helios_local {
             image_cmd = image_cmd
                 .arg("-p") // use an external package repository
-                .arg(format!("helios-dev={HELIOS_PKGREPO}"))
+                .arg(format!("helios={HELIOS_PKGREPO}"))
         }
 
         // When OPTE_COMMIT is set, download the override p5p from buildomat
         // and add it as a package source for the image build.
         if let Some(ov) = &opte_override {
             let p5p_path = tempdir.path().join(format!("opte-{target}.p5p"));
-            let commit = ov.commit.clone();
-            let dest = p5p_path.clone();
-            let cl = client.clone();
-            let log = logger.clone();
             jobs.push(
                 format!("{target}-opte-p5p"),
-                download_opte_p5p(log, cl, commit, dest),
+                download_opte_p5p(&logger, &client, &ov.commit, &p5p_path),
             );
 
             image_cmd = image_cmd
@@ -927,7 +923,9 @@ struct OpteOverride {
 }
 
 /// Parse `tools/opte_version_override` for `OPTE_COMMIT`. Returns `None` if
-/// `OPTE_COMMIT` is unset or empty.
+/// `OPTE_COMMIT` is unset or empty. Errors if more than one non-comment
+/// `OPTE_COMMIT=` assignment is present, since a stale line above the active
+/// one would otherwise win silently.
 async fn parse_opte_version_override(
     path: &Utf8PathBuf,
 ) -> Result<Option<OpteOverride>> {
@@ -935,57 +933,74 @@ async fn parse_opte_version_override(
         .await
         .context("failed to read tools/opte_version_override")?;
 
-    for line in contents.lines() {
-        let line = line.trim();
-        if let Some(val) = line.strip_prefix("OPTE_COMMIT=") {
-            let val = val.trim_matches('"');
-            if !val.is_empty() {
-                return Ok(Some(OpteOverride { commit: val.to_string() }));
-            }
-        }
+    let assignments: Vec<&str> = contents
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("OPTE_COMMIT="))
+        .map(|val| val.trim_matches(|c| c == '"' || c == '\''))
+        .collect();
+
+    if assignments.len() > 1 {
+        bail!(
+            "tools/opte_version_override contains {} OPTE_COMMIT \
+             assignments (expected at most 1)",
+            assignments.len()
+        );
     }
 
-    Ok(None)
+    Ok(assignments
+        .into_iter()
+        .find(|val| !val.is_empty())
+        .map(|commit| OpteOverride { commit: commit.to_string() }))
 }
 
 const OPTE_BUILDOMAT_BASE: &str =
     "https://buildomat.eng.oxide.computer/public/file/oxidecomputer/opte";
 
 /// Download the OPTE override p5p archive from buildomat.
-async fn download_opte_p5p(
-    logger: Logger,
-    client: reqwest::Client,
-    commit: String,
-    dest: Utf8PathBuf,
-) -> Result<()> {
-    let url = format!("{OPTE_BUILDOMAT_BASE}/repo/{commit}/opte.p5p");
-    info!(logger, "downloading OPTE override p5p from {url}");
-    for attempt in 1..=RETRY_ATTEMPTS {
-        let result = async {
-            let response = client.get(&url).send().await?.error_for_status()?;
-            let bytes = response.bytes().await?;
-            fs::write(&dest, &bytes).await?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-
-        match result {
-            Ok(()) => {
-                info!(logger, "downloaded OPTE p5p to {dest}");
-                return Ok(());
+fn download_opte_p5p(
+    logger: &Logger,
+    client: &reqwest::Client,
+    commit: &str,
+    dest: &Utf8PathBuf,
+) -> impl Future<Output = Result<()>> + Send + 'static {
+    let logger = logger.clone();
+    let client = client.clone();
+    let commit = commit.to_string();
+    let dest = dest.clone();
+    async move {
+        let url = format!("{OPTE_BUILDOMAT_BASE}/repo/{commit}/opte.p5p");
+        info!(logger, "downloading OPTE override p5p from {url}");
+        for attempt in 1..=RETRY_ATTEMPTS {
+            let result = async {
+                let response =
+                    client.get(&url).send().await?.error_for_status()?;
+                let bytes = response.bytes().await?;
+                fs::write(&dest, &bytes).await?;
+                Ok::<_, anyhow::Error>(())
             }
-            Err(err) => {
-                if attempt == RETRY_ATTEMPTS {
-                    return Err(err).with_context(|| {
-                        format!("failed to download OPTE p5p from {url}")
-                    });
+            .await;
+
+            match result {
+                Ok(()) => {
+                    info!(logger, "downloaded OPTE p5p to {dest}");
+                    return Ok(());
                 }
-                info!(logger, "retrying OPTE p5p download (attempt {attempt})");
+                Err(err) => {
+                    if attempt == RETRY_ATTEMPTS {
+                        return Err(err).with_context(|| {
+                            format!("failed to download OPTE p5p from {url}")
+                        });
+                    }
+                    info!(
+                        logger,
+                        "retrying OPTE p5p download (attempt {attempt})"
+                    );
+                }
             }
         }
-    }
 
-    bail!("failed to download OPTE p5p after {RETRY_ATTEMPTS} attempts")
+        bail!("failed to download OPTE p5p after {RETRY_ATTEMPTS} attempts")
+    }
 }
 
 async fn host_add_root_profile(host_proto_root: Utf8PathBuf) -> Result<()> {

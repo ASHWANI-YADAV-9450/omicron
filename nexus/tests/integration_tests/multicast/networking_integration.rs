@@ -818,15 +818,25 @@ async fn test_multicast_sled_agent_m2p_and_subscriptions(
 
     // Verify per-VMM multicast subscription on the sim sled-agent.
     {
+        let propolis_id = cptestctx
+            .server
+            .server_context()
+            .nexus
+            .active_instance_info(&instance_id, None)
+            .await
+            .unwrap()
+            .expect("instance should have an active VMM")
+            .propolis_id;
+
         let groups = sled_agent.instance_multicast_groups.lock().unwrap();
-        let instance_groups = groups
-            .get(&instance_id)
-            .expect("Sled-agent should have multicast groups for instance");
+        let vmm_groups = groups
+            .get(&propolis_id)
+            .expect("Sled-agent should have multicast groups for VMM");
 
         assert!(
-            instance_groups.iter().any(|m| m.group_ip == multicast_ip),
-            "Instance should be subscribed to multicast group \
-             {multicast_ip}, got: {instance_groups:?}"
+            vmm_groups.iter().any(|m| m.group_ip == multicast_ip),
+            "VMM should be subscribed to multicast group \
+             {multicast_ip}, got: {vmm_groups:?}"
         );
     }
 
@@ -1102,14 +1112,24 @@ async fn test_multicast_multi_sled_m2p_propagation(
         .unwrap()
         .sled_agent();
 
+    let propolis_id = cptestctx
+        .server
+        .server_context()
+        .nexus
+        .active_instance_info(&instance_id, None)
+        .await
+        .unwrap()
+        .expect("instance should have an active VMM")
+        .propolis_id;
+
     activate_then_wait_for_condition(
         &cptestctx.lockstep_client,
         || async {
             let groups =
                 hosting_agent.instance_multicast_groups.lock().unwrap();
-            match groups.get(&instance_id) {
-                Some(instance_groups)
-                    if instance_groups
+            match groups.get(&propolis_id) {
+                Some(vmm_groups)
+                    if vmm_groups
                         .iter()
                         .any(|m| m.group_ip == multicast_ip) =>
                 {
@@ -1643,14 +1663,16 @@ async fn test_multicast_cold_start_reestablishment(
         .unwrap()
         .sled_agent();
 
+    let post_propolis_id = post_info.propolis_id;
+
     activate_then_wait_for_condition(
         &cptestctx.lockstep_client,
         || async {
             let groups =
                 post_hosting_agent.instance_multicast_groups.lock().unwrap();
-            match groups.get(&instance_id) {
-                Some(instance_groups)
-                    if instance_groups
+            match groups.get(&post_propolis_id) {
+                Some(vmm_groups)
+                    if vmm_groups
                         .iter()
                         .any(|m| m.group_ip == multicast_ip) =>
                 {

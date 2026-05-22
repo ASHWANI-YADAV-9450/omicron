@@ -46,10 +46,9 @@ use sled_agent_types::firewall_rules::VpcFirewallRulesEnsureBody;
 use sled_agent_types::instance::SledVmmState;
 use sled_agent_types::instance::{
     InstanceEnsureBody, InstanceExternalIpBody, InstanceMulticastMembership,
-    InstancePathParam, VmmIssueDiskSnapshotRequestBody,
-    VmmIssueDiskSnapshotRequestPathParam, VmmIssueDiskSnapshotRequestResponse,
-    VmmPathParam, VmmPutStateBody, VmmPutStateResponse, VmmUnregisterResponse,
-    VpcPathParam,
+    VmmIssueDiskSnapshotRequestBody, VmmIssueDiskSnapshotRequestPathParam,
+    VmmIssueDiskSnapshotRequestResponse, VmmPathParam, VmmPutStateBody,
+    VmmPutStateResponse, VmmUnregisterResponse, VpcPathParam,
 };
 use sled_agent_types::inventory::{Inventory, OmicronSledConfig};
 use sled_agent_types::multicast::{
@@ -84,7 +83,7 @@ use trust_quorum_types::messages::{
 use trust_quorum_types::status::{CommitStatus, CoordinatorStatus, NodeStatus};
 
 // Fixed identifiers for prior versions only
-use sled_agent_types_versions::{v1, v7, v20, v25, v26, v30, v33};
+use sled_agent_types_versions::{v1, v7, v20, v25, v26, v30, v33, v39};
 use sled_diagnostics::{
     SledDiagnosticsCommandHttpOutput, SledDiagnosticsQueryOutput,
 };
@@ -712,35 +711,43 @@ impl SledAgentApi for SledAgentImpl {
             .await
     }
 
-    async fn instance_join_multicast_group(
+    async fn vmm_join_multicast_group(
         rqctx: RequestContext<Self::Context>,
-        path_params: Path<InstancePathParam>,
+        path_params: Path<VmmPathParam>,
         body: TypedBody<InstanceMulticastMembership>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let sa = rqctx.context();
-        let instance_id = path_params.into_inner().instance_id;
+        let propolis_id = path_params.into_inner().propolis_id;
         let membership = body.into_inner();
         sa.latencies()
             .instrument_dropshot_handler(&rqctx, async {
-                sa.instance_join_multicast_group(instance_id, &membership)
-                    .await?;
+                let Some(instance_id) =
+                    sa.instance_id_for_propolis(propolis_id).await?
+                else {
+                    return Ok(HttpResponseUpdatedNoContent());
+                };
+                sa.vmm_join_multicast_group(instance_id, &membership).await?;
                 Ok(HttpResponseUpdatedNoContent())
             })
             .await
     }
 
-    async fn instance_leave_multicast_group(
+    async fn vmm_leave_multicast_group(
         rqctx: RequestContext<Self::Context>,
-        path_params: Path<InstancePathParam>,
+        path_params: Path<VmmPathParam>,
         body: TypedBody<InstanceMulticastMembership>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let sa = rqctx.context();
-        let instance_id = path_params.into_inner().instance_id;
+        let propolis_id = path_params.into_inner().propolis_id;
         let membership = body.into_inner();
         sa.latencies()
             .instrument_dropshot_handler(&rqctx, async {
-                sa.instance_leave_multicast_group(instance_id, &membership)
-                    .await?;
+                let Some(instance_id) =
+                    sa.instance_id_for_propolis(propolis_id).await?
+                else {
+                    return Ok(HttpResponseUpdatedNoContent());
+                };
+                sa.vmm_leave_multicast_group(instance_id, &membership).await?;
                 Ok(HttpResponseUpdatedNoContent())
             })
             .await
@@ -770,8 +777,7 @@ impl SledAgentApi for SledAgentImpl {
                     // No registered VMM means no OPTE port to update.
                     return Ok(HttpResponseUpdatedNoContent());
                 };
-                sa.instance_join_multicast_group(instance_id, &membership)
-                    .await?;
+                sa.vmm_join_multicast_group(instance_id, &membership).await?;
                 Ok(HttpResponseUpdatedNoContent())
             })
             .await
@@ -800,8 +806,7 @@ impl SledAgentApi for SledAgentImpl {
                 else {
                     return Ok(HttpResponseUpdatedNoContent());
                 };
-                sa.instance_leave_multicast_group(instance_id, &membership)
-                    .await?;
+                sa.vmm_leave_multicast_group(instance_id, &membership).await?;
                 Ok(HttpResponseUpdatedNoContent())
             })
             .await
@@ -1110,6 +1115,7 @@ impl SledAgentApi for SledAgentImpl {
         use v20::early_networking::EarlyNetworkConfigBody as BodyV20;
         use v26::early_networking::EarlyNetworkConfigBody as BodyV26;
         use v30::early_networking::EarlyNetworkConfigBody as BodyV30;
+        use v33::system_networking::SystemNetworkingConfig as BodyV33;
         type LatestEnvelope = EarlyNetworkConfigEnvelope;
 
         let sa = rqctx.context();
@@ -1137,7 +1143,7 @@ impl SledAgentApi for SledAgentImpl {
                                     ))
                                 })?;
                         let body = BodyV20::from(BodyV26::from(BodyV30::from(
-                            latest_version_body,
+                            BodyV33::from(latest_version_body),
                         )));
                         v20::early_networking::EarlyNetworkConfig {
                             generation: config.generation,
@@ -1156,6 +1162,26 @@ impl SledAgentApi for SledAgentImpl {
                 Ok(HttpResponseOk(config))
             })
             .await
+    }
+
+    async fn write_network_bootstore_config_v39(
+        rqctx: RequestContext<Self::Context>,
+        body: TypedBody<v39::system_networking::WriteNetworkConfigRequest>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        let sa = rqctx.context();
+        let bs = sa.bootstore();
+        let body = body.into_inner();
+        let config = EarlyNetworkConfigEnvelope::from(&body.body)
+            .serialize_to_bootstore_with_generation(body.generation);
+
+        bs.update_network_config(config).await.map_err(|e| {
+            HttpError::for_internal_error(format!(
+                "failed to write updated config to boot store: {}",
+                InlineErrorChain::new(&e),
+            ))
+        })?;
+
+        Ok(HttpResponseUpdatedNoContent())
     }
 
     async fn write_network_bootstore_config_v33(

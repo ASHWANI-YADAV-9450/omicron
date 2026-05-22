@@ -25,7 +25,7 @@ use sled_agent_types_versions::latest::multicast::{
 };
 use sled_agent_types_versions::{
     latest, v1, v4, v6, v7, v9, v10, v11, v12, v14, v16, v17, v18, v20, v22,
-    v24, v25, v26, v28, v29, v30, v31, v33,
+    v24, v25, v26, v28, v29, v30, v31, v33, v34, v37, v39,
 };
 use sled_diagnostics::SledDiagnosticsQueryOutput;
 use slog_error_chain::InlineErrorChain;
@@ -42,7 +42,12 @@ api_versions!([
     // |  example for the next person.
     // v
     // (next_int, IDENT),
-    (36, MCAST_M2P_FORWARDING),
+    (41, MCAST_M2P_FORWARDING),
+    (40, ADD_FMD_TO_INVENTORY),
+    (39, BOOTSTORE_SERVICE_NAT_GENERATION),
+    (38, RENAME_PORT_FEC_SPEED_TO_LINK_FEC_SPEED),
+    (37, MODIFY_SVC_ENABLED_NOT_ONLINE_STATE),
+    (36, DROPSHOT_FREEFORM_BODY_DESC),
     (35, INLINE_ROUTER_PEER_IP_ADDR),
     (34, MODIFY_SVCS_TYPES),
     (33, BOOTSTORE_SERVICE_NAT),
@@ -637,30 +642,30 @@ pub trait SledAgentApi {
 
     #[endpoint {
         method = PUT,
-        path = "/instances/{instance_id}/multicast-group",
+        path = "/vmms/{propolis_id}/multicast-group",
         versions = VERSION_MCAST_M2P_FORWARDING..,
     }]
-    async fn instance_join_multicast_group(
+    async fn vmm_join_multicast_group(
         rqctx: RequestContext<Self::Context>,
-        path_params: Path<latest::instance::InstancePathParam>,
+        path_params: Path<latest::instance::VmmPathParam>,
         body: TypedBody<latest::instance::InstanceMulticastMembership>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
 
     #[endpoint {
         method = DELETE,
-        path = "/instances/{instance_id}/multicast-group",
+        path = "/vmms/{propolis_id}/multicast-group",
         versions = VERSION_MCAST_M2P_FORWARDING..,
     }]
-    async fn instance_leave_multicast_group(
+    async fn vmm_leave_multicast_group(
         rqctx: RequestContext<Self::Context>,
-        path_params: Path<latest::instance::InstancePathParam>,
+        path_params: Path<latest::instance::VmmPathParam>,
         body: TypedBody<latest::instance::InstanceMulticastMembership>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
 
     /// Join a multicast group.
-    //
-    // Deprecated. This was keyed by the active VMM's Propolis ID, while
-    // newer versions use an instance-scoped endpoint.
+    ///
+    /// Accepts a tagged `InstanceMulticastBody` request.
+    /// Superseded in MCAST_M2P_FORWARDING.
     #[endpoint {
         operation_id = "vmm_join_multicast_group",
         method = PUT,
@@ -671,12 +676,23 @@ pub trait SledAgentApi {
         rqctx: RequestContext<Self::Context>,
         path_params: Path<v1::instance::VmmPathParam>,
         body: TypedBody<v7::instance::InstanceMulticastBody>,
-    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        let body = body.try_map(|b| match b {
+            v7::instance::InstanceMulticastBody::Join(m) => Ok(m),
+            v7::instance::InstanceMulticastBody::Leave(_) => {
+                Err(HttpError::for_bad_request(
+                    None,
+                    "Join endpoint cannot process Leave operations".to_string(),
+                ))
+            }
+        })?;
+        Self::vmm_join_multicast_group(rqctx, path_params, body).await
+    }
 
     /// Leave a multicast group.
-    //
-    // Deprecated. This was keyed by the active VMM's Propolis ID, while
-    // newer versions use an instance-scoped endpoint.
+    ///
+    /// Accepts a tagged `InstanceMulticastBody` request.
+    /// Superseded in MCAST_M2P_FORWARDING.
     #[endpoint {
         operation_id = "vmm_leave_multicast_group",
         method = DELETE,
@@ -687,7 +703,18 @@ pub trait SledAgentApi {
         rqctx: RequestContext<Self::Context>,
         path_params: Path<v1::instance::VmmPathParam>,
         body: TypedBody<v7::instance::InstanceMulticastBody>,
-    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        let body = body.try_map(|b| match b {
+            v7::instance::InstanceMulticastBody::Leave(m) => Ok(m),
+            v7::instance::InstanceMulticastBody::Join(_) => {
+                Err(HttpError::for_bad_request(
+                    None,
+                    "Leave endpoint cannot process Join operations".to_string(),
+                ))
+            }
+        })?;
+        Self::vmm_leave_multicast_group(rqctx, path_params, body).await
+    }
 
     #[endpoint {
         method = PUT,
@@ -1035,7 +1062,20 @@ pub trait SledAgentApi {
     #[endpoint {
         method = PUT,
         path = "/network-bootstore-config",
-        versions = VERSION_BOOTSTORE_SERVICE_NAT..,
+        versions = VERSION_BOOTSTORE_SERVICE_NAT_GENERATION..,
+        operation_id = "write_network_bootstore_config",
+    }]
+    async fn write_network_bootstore_config_v39(
+        rqctx: RequestContext<Self::Context>,
+        body: TypedBody<v39::system_networking::WriteNetworkConfigRequest>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+
+    // As described above, this must not forward to newer versions; sled-agent
+    // must implement this by faithfully serializing the requested version.
+    #[endpoint {
+        method = PUT,
+        path = "/network-bootstore-config",
+        versions = VERSION_BOOTSTORE_SERVICE_NAT..VERSION_BOOTSTORE_SERVICE_NAT_GENERATION,
         operation_id = "write_network_bootstore_config",
     }]
     async fn write_network_bootstore_config_v33(
@@ -1121,11 +1161,41 @@ pub trait SledAgentApi {
     #[endpoint {
         method = GET,
         path = "/inventory",
-        versions = VERSION_MODIFY_SVCS_TYPES..,
+        versions = VERSION_ADD_FMD_TO_INVENTORY..,
     }]
     async fn inventory(
         rqctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseOk<latest::inventory::Inventory>, HttpError>;
+
+    /// Fetch basic information about this sled
+    #[endpoint {
+        operation_id = "inventory",
+        method = GET,
+        path = "/inventory",
+        versions = VERSION_MODIFY_SVC_ENABLED_NOT_ONLINE_STATE..VERSION_ADD_FMD_TO_INVENTORY,
+    }]
+    async fn inventory_v37(
+        rqctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<v37::inventory::Inventory>, HttpError> {
+        Self::inventory(rqctx).await.map(|HttpResponseOk(inv)| {
+            HttpResponseOk(v37::inventory::Inventory::from(inv))
+        })
+    }
+
+    /// Fetch basic information about this sled
+    #[endpoint {
+        operation_id = "inventory",
+        method = GET,
+        path = "/inventory",
+        versions = VERSION_MODIFY_SVCS_TYPES..VERSION_MODIFY_SVC_ENABLED_NOT_ONLINE_STATE,
+    }]
+    async fn inventory_v34(
+        rqctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<v34::inventory::Inventory>, HttpError> {
+        Self::inventory_v37(rqctx).await.map(|HttpResponseOk(inv)| {
+            HttpResponseOk(v34::inventory::Inventory::from(inv))
+        })
+    }
 
     /// Fetch basic information about this sled
     #[endpoint {
@@ -1137,7 +1207,7 @@ pub trait SledAgentApi {
     async fn inventory_v28(
         rqctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseOk<v28::inventory::Inventory>, HttpError> {
-        Self::inventory(rqctx).await.map(|HttpResponseOk(inv)| {
+        Self::inventory_v34(rqctx).await.map(|HttpResponseOk(inv)| {
             HttpResponseOk(v28::inventory::Inventory::from(inv))
         })
     }

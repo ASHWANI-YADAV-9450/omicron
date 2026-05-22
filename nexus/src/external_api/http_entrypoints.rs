@@ -56,7 +56,10 @@ use nexus_types::external_api::identity_provider::IdentityProvider;
 use nexus_types::external_api::image::Image;
 use nexus_types::external_api::ip_pool::{IpPool, IpPoolRange};
 use nexus_types::external_api::metrics::SystemMetricsPathParam;
-use nexus_types::external_api::physical_disk::PhysicalDisk;
+use nexus_types::external_api::physical_disk::{
+    PhysicalDisk, PhysicalDiskAdoptionRequest, PhysicalDiskAdoptionRequestPath,
+    PhysicalDiskManufacturerIdentity, UnadoptedPhysicalDisk,
+};
 use nexus_types::external_api::probe::ProbeInfo;
 use nexus_types::external_api::project::Project;
 use nexus_types::external_api::rack::{Rack, RackMembershipStatus};
@@ -70,6 +73,7 @@ use nexus_types::external_api::user::{Group, User, UserBuiltin};
 use nexus_types::external_api::vpc::{Vpc, VpcRouter, VpcSubnet};
 use nexus_types_versions::latest::headers::RangeRequest;
 use nexus_types_versions::v2025_11_20_00;
+use nexus_types_versions::v2026_01_08_00;
 use omicron_common::address::IpRange;
 use omicron_common::api::external::AddressLot;
 use omicron_common::api::external::AddressLotBlock;
@@ -83,14 +87,12 @@ use omicron_common::api::external::Error;
 use omicron_common::api::external::Instance;
 use omicron_common::api::external::InstanceNetworkInterface;
 use omicron_common::api::external::InternalContext;
-use omicron_common::api::external::LldpLinkConfig;
 use omicron_common::api::external::LldpNeighbor;
 use omicron_common::api::external::NameOrId;
 use omicron_common::api::external::Probe;
 use omicron_common::api::external::RouterRoute;
 use omicron_common::api::external::RouterRouteKind;
 use omicron_common::api::external::ServiceIcmpConfig;
-use omicron_common::api::external::SwitchPortSettingsIdentity;
 use omicron_common::api::external::VpcFirewallRuleUpdateParams;
 use omicron_common::api::external::VpcFirewallRules;
 use omicron_common::api::external::http_pagination::PaginatedBy;
@@ -4072,7 +4074,7 @@ impl NexusExternalApi for NexusExternalApiImpl {
             let params = new_settings.into_inner();
             let result =
                 nexus.switch_port_settings_post(&opctx, params).await?;
-            let settings: networking::SwitchPortSettings = result.into();
+            let settings: networking::SwitchPortSettings = result.try_into()?;
             Ok(HttpResponseCreated(settings))
         })
         .await
@@ -4096,7 +4098,7 @@ impl NexusExternalApi for NexusExternalApiImpl {
             PaginatedByNameOrId<networking::SwitchPortSettingsSelector>,
         >,
     ) -> Result<
-        HttpResponseOk<ResultsPage<SwitchPortSettingsIdentity>>,
+        HttpResponseOk<ResultsPage<networking::SwitchPortSettingsIdentity>>,
         HttpError,
     > {
         let apictx = rqctx.context();
@@ -4140,7 +4142,7 @@ impl NexusExternalApi for NexusExternalApiImpl {
                 crate::context::op_context_for_external_api(&rqctx).await?;
             let settings =
                 nexus.switch_port_settings_get(&opctx, &query).await?;
-            Ok(HttpResponseOk(settings.into()))
+            Ok(HttpResponseOk(settings.try_into()?))
         };
         apictx
             .context
@@ -4242,7 +4244,7 @@ impl NexusExternalApi for NexusExternalApiImpl {
         rqctx: RequestContext<ApiContext>,
         path_params: Path<networking::SwitchPortPathSelector>,
         query_params: Query<networking::SwitchPortSelector>,
-    ) -> Result<HttpResponseOk<LldpLinkConfig>, HttpError> {
+    ) -> Result<HttpResponseOk<networking::LldpLinkConfig>, HttpError> {
         let apictx = rqctx.context();
         let handler = async {
             let nexus = &apictx.context.nexus;
@@ -4271,7 +4273,7 @@ impl NexusExternalApi for NexusExternalApiImpl {
         rqctx: RequestContext<ApiContext>,
         path_params: Path<networking::SwitchPortPathSelector>,
         query_params: Query<networking::SwitchPortSelector>,
-        config: TypedBody<LldpLinkConfig>,
+        config: TypedBody<networking::LldpLinkConfig>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         audit_and_time(&rqctx, |opctx, nexus| async move {
             let query = query_params.into_inner();
@@ -5239,7 +5241,7 @@ impl NexusExternalApi for NexusExternalApiImpl {
             let instance_lookup =
                 nexus.instance_lookup(&opctx, instance_selector)?;
             let result = nexus
-                .instance_join_multicast_group(
+                .vmm_join_multicast_group(
                     &opctx,
                     &path.multicast_group,
                     &instance_lookup,
@@ -5277,7 +5279,7 @@ impl NexusExternalApi for NexusExternalApiImpl {
             let group_lookup =
                 nexus.multicast_group_lookup(&opctx, &group_selector).await?;
             nexus
-                .instance_leave_multicast_group(
+                .vmm_leave_multicast_group(
                     &opctx,
                     &group_lookup,
                     &instance_lookup,
@@ -5285,6 +5287,32 @@ impl NexusExternalApi for NexusExternalApiImpl {
                 .await?;
             Ok(HttpResponseDeleted())
         })
+        .await
+    }
+
+    // Pre-MULTICAST_SOURCE_LIMITS version: same types as the latest variant
+    // (re-exported through `latest::`), so delegate directly. The behavioral
+    // difference (per-member and per-group source IP caps) is enforced
+    // unconditionally in the Nexus app layer.
+    async fn instance_multicast_group_join_v2026_01_08_00(
+        rqctx: RequestContext<ApiContext>,
+        path_params: Path<
+            v2026_01_08_00::multicast::InstanceMulticastGroupPath,
+        >,
+        query_params: Query<project::OptionalProjectSelector>,
+        body_params: TypedBody<
+            v2026_01_08_00::multicast::InstanceMulticastGroupJoin,
+        >,
+    ) -> Result<
+        HttpResponseCreated<v2026_01_08_00::multicast::MulticastGroupMember>,
+        HttpError,
+    > {
+        Self::instance_multicast_group_join(
+            rqctx,
+            path_params,
+            query_params,
+            body_params,
+        )
         .await
     }
 
@@ -5322,7 +5350,7 @@ impl NexusExternalApi for NexusExternalApiImpl {
             let result = apictx
                 .context
                 .nexus
-                .instance_join_multicast_group(
+                .vmm_join_multicast_group(
                     &opctx,
                     &path.multicast_group,
                     &instance_lookup,
@@ -6485,6 +6513,13 @@ impl NexusExternalApi for NexusExternalApiImpl {
             .await
     }
 
+    // This request isn't currently paginated. The query is somewhat complex
+    // underneath and doesn't support pagination right now. We would need a way
+    // to order filtered `InvPhysicalDisk` objects to support pagination, and
+    // we've decided to punt on this for now. The justification for punting is
+    // that in single-rack systems there is a limit to the number of disks we'd
+    // adopt at one time. The maximum is 320 U.2 drives in an entire rack, and
+    // we won't be replacing them all at once.
     async fn sled_list_uninitialized(
         rqctx: RequestContext<ApiContext>,
         query: Query<PaginationParams<EmptyScanParams, String>>,
@@ -6693,6 +6728,115 @@ impl NexusExternalApi for NexusExternalApiImpl {
             .external_latencies
             .instrument_dropshot_handler(&rqctx, handler)
             .await
+    }
+
+    async fn physical_disk_list_unadopted(
+        rqctx: RequestContext<ApiContext>,
+        query: Query<PaginationParams<EmptyScanParams, String>>,
+    ) -> Result<HttpResponseOk<ResultsPage<UnadoptedPhysicalDisk>>, HttpError>
+    {
+        let apictx = rqctx.context();
+        let pag_params = query.into_inner();
+        if let dropshot::WhichPage::Next(last_seen) = &pag_params.page {
+            return Err(Error::invalid_value(
+                last_seen.clone(),
+                "pagination currently unsupported",
+            )
+            .into());
+        }
+        let handler = async {
+            let nexus = &apictx.context.nexus;
+            let opctx =
+                crate::context::op_context_for_external_api(&rqctx).await?;
+            let disks = nexus
+                .physical_disk_list_unadopted(&opctx)
+                .await?
+                .into_iter()
+                .map(|d| UnadoptedPhysicalDisk {
+                    sled_id: d.sled_id.into(),
+                    slot: d.slot,
+                    variant: d.variant.into(),
+                    disk_id: PhysicalDiskManufacturerIdentity {
+                        vendor: d.vendor,
+                        serial: d.serial,
+                        model: d.model,
+                    },
+                })
+                .collect();
+            Ok(HttpResponseOk(ResultsPage { items: disks, next_page: None }))
+        };
+        apictx
+            .context
+            .external_latencies
+            .instrument_dropshot_handler(&rqctx, handler)
+            .await
+    }
+
+    async fn physical_disk_list_adoption_requests(
+        rqctx: RequestContext<Self::Context>,
+        query_params: Query<PaginatedById>,
+    ) -> Result<
+        HttpResponseOk<ResultsPage<PhysicalDiskAdoptionRequest>>,
+        HttpError,
+    > {
+        let apictx = rqctx.context();
+        let handler = async {
+            let nexus = &apictx.context.nexus;
+            let query = query_params.into_inner();
+            let opctx =
+                crate::context::op_context_for_external_api(&rqctx).await?;
+            let requests = nexus
+                .physical_disk_adoption_request_list(
+                    &opctx,
+                    &data_page_params_for(&rqctx, &query)?,
+                )
+                .await?
+                .into_iter()
+                .map(|r| r.into())
+                .collect();
+            Ok(HttpResponseOk(ScanById::results_page(
+                &query,
+                requests,
+                &|_, req: &PhysicalDiskAdoptionRequest| {
+                    req.id.into_untyped_uuid()
+                },
+            )?))
+        };
+        apictx
+            .context
+            .external_latencies
+            .instrument_dropshot_handler(&rqctx, handler)
+            .await
+    }
+
+    async fn physical_disk_enable_adoption(
+        rqctx: RequestContext<Self::Context>,
+        req: TypedBody<PhysicalDiskManufacturerIdentity>,
+    ) -> Result<HttpResponseCreated<PhysicalDiskAdoptionRequest>, HttpError>
+    {
+        audit_and_time(&rqctx, |opctx, nexus| async move {
+            let request = nexus
+                .physical_disk_enable_adoption(&opctx, req.into_inner())
+                .await?;
+            Ok(HttpResponseCreated(request))
+        })
+        .await
+    }
+
+    async fn physical_disk_disable_adoption(
+        rqctx: RequestContext<Self::Context>,
+        path_params: Path<PhysicalDiskAdoptionRequestPath>,
+    ) -> Result<HttpResponseDeleted, HttpError> {
+        audit_and_time(&rqctx, |opctx, nexus| async move {
+            nexus
+                .physical_disk_disable_adoption(
+                    &opctx,
+                    path_params.into_inner().physical_disk_adoption_req_id,
+                )
+                .await?;
+            Ok(HttpResponseDeleted())
+        })
+        .await
     }
 
     // Switches

@@ -605,8 +605,8 @@ source.type = "prebuilt"
 source.repo = "management-gateway-service"
 # In general, this commit should match the pinned revision of `gateway-sp-comms`
 # in `Cargo.toml`.
-source.commit = "ea2f39ccdea124b5affcad0ca17bc5dacf65823a"
-source.sha256 = "922a5eb2d800e7248f8a8f2a34ce855451e46877022e0305dac2f5f956456573"
+source.commit = "745a508cb97b7ca9b4c10ec9592c980eb769b10d"
+source.sha256 = "24368fb049c3bcdda56c5e4b1f18e2371aa5699ac73f161e12d1ebd842293b71"
 output.type = "zone"
 output.intermediate_only = true
 
@@ -624,10 +624,10 @@ only_for_targets.image = "standard"
 # 3. Use source.type = "manual" instead of "prebuilt"
 source.type = "prebuilt"
 source.repo = "crucible"
-source.commit = "ae1da83e66c648574827298f4bc444632bf4d047"
+source.commit = "3c1708d86e10f0370807388a1efe092edd99d431"
 # The SHA256 digest is automatically posted to:
 # https://buildomat.eng.oxide.computer/public/file/oxidecomputer/crucible/image/<commit>/crucible.sha256.txt
-source.sha256 = "bbb68e8c29edba3b3e42267e8fb533217b38e9dd88c3a3faf980624f348fff46"
+source.sha256 = "5c5bc85240acf5fbc8528cfd7930a025d9e00c08bf890df652b3aaee796e8093"
 output.type = "zone"
 output.intermediate_only = true
 
@@ -636,10 +636,10 @@ service_name = "crucible_pantry_prebuilt"
 only_for_targets.image = "standard"
 source.type = "prebuilt"
 source.repo = "crucible"
-source.commit = "ae1da83e66c648574827298f4bc444632bf4d047"
+source.commit = "3c1708d86e10f0370807388a1efe092edd99d431"
 # The SHA256 digest is automatically posted to:
 # https://buildomat.eng.oxide.computer/public/file/oxidecomputer/crucible/image/<commit>/crucible-pantry.sha256.txt
-source.sha256 = "7c568698b3fe1dffb01865860a1753939b60d1647140c42980af9bd334ac5094"
+source.sha256 = "9bdeddff8d1c2133c6be238b35a498138d7bcecb26df7820f5d50cde781dac7a"
 output.type = "zone"
 output.intermediate_only = true
 
@@ -653,10 +653,10 @@ service_name = "crucible_utils"
 only_for_targets.image = "standard"
 source.type = "prebuilt"
 source.repo = "crucible"
-source.commit = "ae1da83e66c648574827298f4bc444632bf4d047"
+source.commit = "3c1708d86e10f0370807388a1efe092edd99d431"
 # The SHA256 digest is automatically posted to:
 # https://buildomat.eng.oxide.computer/public/file/oxidecomputer/crucible/image/<commit>/crucible-utils.sha256.txt
-source.sha256 = "d2fdbe546dd98b05ac35c2ce815e0eebbba8236d2bdb0fbf6a90fcf5e54ca955"
+source.sha256 = "13dfdf6272fbe129b7b608b248cc017f2cc3802b41f50755038669f5eb6b2c96"
 output.type = "tarball"
 
 # Refer to
@@ -667,10 +667,10 @@ service_name = "propolis-server"
 only_for_targets.image = "standard"
 source.type = "prebuilt"
 source.repo = "propolis"
-source.commit = "784de5e4b123b48e574bbffc1188c0d5c30b2e62"
+source.commit = "75518ad2c26db9278895ab1262c28daf13bfdffd"
 # The SHA256 digest is automatically posted to:
 # https://buildomat.eng.oxide.computer/public/file/oxidecomputer/propolis/image/<commit>/propolis-server.sha256.txt
-source.sha256 = "e901f8f002f6ffca76ad7b630a915d9746b86717c22e9cd2592d56cbcf0e9dda"
+source.sha256 = "5dd6af4c615e471cde8df42c0a9152e879e552ad248910d8e74c007b6bc028c7"
 output.type = "zone"
 
 [package.mg-ddm-gz]
@@ -683,10 +683,10 @@ source.repo = "maghemite"
 # `tools/maghemite_openapi_version`. Failing to do so will cause a failure when
 # building `ddm-admin-client` (which will instruct you to update
 # `tools/maghemite_openapi_version`).
-source.commit = "c3c3032f8bdc91d6faf2b36e05b8375a0980765c"
+source.commit = "5060d5864df864741dac8a0a4078fa4ecc3c73c8"
 # The SHA256 digest is automatically posted to:
 # https://buildomat.eng.oxide.computer/public/file/oxidecomputer/maghemite/image/<commit>/mg-ddm-gz.sha256.txt
-source.sha256 = "751f94de83cf95d2215f3d910dc49bd5c90c18ec6680a9616755bd91fca3a2b1"
+source.sha256 = "b37a117496ffcee4633d96c1daaec2c0584968573ba3989915b968caccc92007"
 output.type = "tarball"
 
 [package.mg-ddm]
@@ -699,10 +699,10 @@ source.repo = "maghemite"
 # `tools/maghemite_openapi_version`. Failing to do so will cause a failure when
 # building `ddm-admin-client` (which will instruct you to update
 # `tools/maghemite_openapi_version`).
-source.commit = "c3c3032f8bdc91d6faf2b36e05b8375a0980765c"
+source.commit = "5060d5864df864741dac8a0a4078fa4ecc3c73c8"
 # The SHA256 digest is automatically posted to:
 # https://buildomat.eng.oxide.computer/public/file/oxidecomputer/maghemite/image/<commit>/mg-ddm.sha256.txt
-source.sha256 = "4c9b6cf597ec6e26c4f99de82b71482b25cabcd9dd23ccbe87229a997fb6c368"
+source.sha256 = "7ab1f395b5bbe257a7533642b237706503e1aee6df84832f9e8ae840096be79c"
 output.type = "zone"
 output.intermediate_only = true
 
@@ -714,10 +714,10 @@ source.repo = "maghemite"
 # `tools/maghemite_openapi_version`. Failing to do so will cause a failure when
 # building `ddm-admin-client` (which will instruct you to update
 # `tools/maghemite_openapi_version`).
-source.commit = "c3c3032f8bdc91d6faf2b36e05b8375a0980765c"
+source.commit = "5060d5864df864741dac8a0a4078fa4ecc3c73c8"
 # The SHA256 digest is automatically posted to:
 # https://buildomat.eng.oxide.computer/public/file/oxidecomputer/maghemite/image/<commit>/mgd.sha256.txt
-source.sha256 = "f65bf058322013feb2b5771e24046b0c6953d4e9324f8f48374caf7565845851"
+source.sha256 = "96f75128b9c6f836a8c9e55ff06272cfc342f55b3c817bcc9d1e04b0c1f4eb80"
 output.type = "zone"
 output.intermediate_only = true
 
@@ -725,8 +725,8 @@ output.intermediate_only = true
 service_name = "lldp"
 source.type = "prebuilt"
 source.repo = "lldp"
-source.commit = "61479b6922f9112fbe1e722414d2b8055212cb12"
-source.sha256 = "8f988c0b0fa3ad4121ab0e825298601035e56c5c054bdc3a1dfb4d6c8fd5b300"
+source.commit = "0d199cebf8fe3b24b9d943bdc46a00c227e5a345"
+source.sha256 = "4078931e1cccec31e51386c14d08641110d042686074c649d4bbcf8e90658bdb"
 output.type = "zone"
 output.intermediate_only = true
 
@@ -765,8 +765,8 @@ only_for_targets.image = "standard"
 # the other `source.*` keys.
 source.type = "prebuilt"
 source.repo = "dendrite"
-source.commit = "e10e4f5a993fe950ab1b478abb5dcbfa7aa92091"
-source.sha256 = "bf93c4d2c6139dca1bf0abab39be25b20b434d998212d08fd6b2df7b015af268"
+source.commit = "90efdc6cf618523320bc403f1b9484dbd7f762be"
+source.sha256 = "15eed4d125f1088d9a531d0bf812a8217ba1d9daa21d8ae986a5635a90ef951e"
 output.type = "zone"
 output.intermediate_only = true
 
@@ -792,8 +792,8 @@ only_for_targets.image = "standard"
 # the other `source.*` keys.
 source.type = "prebuilt"
 source.repo = "dendrite"
-source.commit = "e10e4f5a993fe950ab1b478abb5dcbfa7aa92091"
-source.sha256 = "841a17b2ccfc3e020c1f581f610b852339b038f250b4a3918adc3f34b87d295b"
+source.commit = "90efdc6cf618523320bc403f1b9484dbd7f762be"
+source.sha256 = "d83419114bbf4eb2a18f91ad67ee9dc5e6e4154159aece7b1b274bdc5d938c4e"
 output.type = "zone"
 output.intermediate_only = true
 
@@ -812,8 +812,8 @@ only_for_targets.image = "standard"
 # the other `source.*` keys.
 source.type = "prebuilt"
 source.repo = "dendrite"
-source.commit = "e10e4f5a993fe950ab1b478abb5dcbfa7aa92091"
-source.sha256 = "5ae4ab1df725365a5399d295eab84f7b4f21b8157e549d6e85c1811817156d2f"
+source.commit = "90efdc6cf618523320bc403f1b9484dbd7f762be"
+source.sha256 = "d5f5f24475ea191a057c63ca388366bc77d6e0e126968028b6384b2bffa45c57"
 output.type = "zone"
 output.intermediate_only = true
 
@@ -833,8 +833,8 @@ setup_hint = "Run `cargo xtask download transceiver-control` to download the nec
 service_name = "thundermuffin"
 source.type = "prebuilt"
 source.repo = "thundermuffin"
-source.commit = "a4a6108d7c9aac2464a0b6898e88132a8f701a13"
-source.sha256 = "dc55a2accd33a347df4cbdc0026cbaccea2c004940c3fec8cadcdd633d440dfa"
+source.commit = "e7ce5975d53f91dbd5696afa959698d8924766ba"
+source.sha256 = "7ac866e0495c05410800272483f80ac7231ea6b533906d535b70024e86d0156b"
 output.type = "zone"
 output.intermediate_only = true
 

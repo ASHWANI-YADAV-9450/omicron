@@ -10,9 +10,15 @@
 #   - install_opte.sh installs directly from the override p5p
 #   - releng image builds use extra_packages with the p5p as a pkg source
 #   - deploy.sh installs from the override p5p on the running system
-#   - ci_check_opte_ver.sh skips version consistency checks
+#   - ci_check_opte_ver.sh enforces OPTE_COMMIT == Cargo dep rev
 #
 # To activate: set OPTE_COMMIT to the git commit hash of the OPTE build.
+# OPTE_COMMIT must equal the `rev` pinned for `oxide-vpc` / `opte-ioctl` in
+# Cargo.toml. The kernel module is built from OPTE_COMMIT and the userland
+# (opte-ioctl, oxide-vpc) is built from the Cargo dep rev. If these hashes
+# diverge, kernel/userland ABI drift surfaces as opaque ioctl failures at
+# runtime. Even kernel-only fixes (logging, perf, internal refactors) must come
+# with a matching Cargo bump.
 #
 # To deactivate (once the new version is published): set OPTE_COMMIT to "".
-OPTE_COMMIT="c570ac2126dbbebbd8e98e73b580c5be6b7e460e"
+OPTE_COMMIT=""

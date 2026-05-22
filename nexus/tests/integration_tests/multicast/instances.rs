@@ -917,12 +917,22 @@ async fn test_multicast_migration_scenarios(
             .unwrap()
             .sled_agent();
 
+        let propolis1_id = cptestctx
+            .server
+            .server_context()
+            .nexus
+            .active_instance_info(&instance1_id, None)
+            .await
+            .unwrap()
+            .expect("instance1 should have an active VMM")
+            .propolis_id;
+
         activate_then_wait_for_condition(
             &cptestctx.lockstep_client,
             || async {
                 let groups =
                     target_agent.instance_multicast_groups.lock().unwrap();
-                let has_sub = groups.get(&instance1_id).map_or(false, |g| {
+                let has_sub = groups.get(&propolis1_id).map_or(false, |g| {
                     g.iter().any(|m| m.group_ip == multicast_ip)
                 });
                 if has_sub { Ok(()) } else { Err(CondCheckError::NotYet::<()>) }

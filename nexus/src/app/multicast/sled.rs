@@ -17,8 +17,9 @@
 //!
 //! [`dataplane`]: super::dataplane
 
+use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
@@ -29,16 +30,18 @@ use omicron_common::api::external;
 use sled_agent_types::early_networking::SwitchSlot;
 use slog::{debug, info, warn};
 
+use nexus_db_lookup::LookupPath;
 use nexus_db_model::{
     MulticastGroup, MulticastGroupMember, MulticastGroupMemberState,
 };
+use nexus_db_queries::authz;
 use nexus_db_queries::context::OpContext;
 use nexus_db_queries::db::DataStore;
 use nexus_types::deployment::SledFilter;
 use nexus_types::identity::{Asset, Resource};
 use omicron_common::api::external::DataPageParams;
 use omicron_uuid_kinds::{
-    GenericUuid, InstanceUuid, MulticastGroupUuid, SledUuid,
+    GenericUuid, InstanceUuid, MulticastGroupUuid, PropolisUuid, SledUuid,
 };
 use sled_agent_client::types::{
     ClearMcast2Phys, ClearMcastForwarding, Mcast2PhysMapping, McastFilterMode,
@@ -117,6 +120,31 @@ impl MulticastSledClient {
     ) -> Result<(), anyhow::Error> {
         let instance_id = InstanceUuid::from_untyped_uuid(member.parent_id);
 
+        // Read-only dispatch lookup, not a mutation. Authorization for the
+        // underlying state change is gated at member-create.
+        let (.., authz_instance) = LookupPath::new(opctx, &self.datastore)
+            .instance_id(member.parent_id)
+            .lookup_for(authz::Action::Read)
+            .await
+            .context("failed to look up instance for multicast subscribe")?;
+        let instance_and_vmm = self
+            .datastore
+            .instance_fetch_with_vmm(opctx, &authz_instance)
+            .await
+            .context("failed to fetch instance with active VMM")?;
+        let Some(vmm) = instance_and_vmm.vmm().as_ref() else {
+            debug!(
+                opctx.log,
+                "instance has no active VMM; skipping multicast subscribe";
+                "member_id" => %member.id,
+                "instance_id" => %instance_id,
+            );
+            return Ok(());
+        };
+        // A racing live migration may invalidate this propolis. The next
+        // reconciler pass converges against the new active VMM.
+        let propolis_id = PropolisUuid::from_untyped_uuid(vmm.id);
+
         let client = self
             .sled_client(opctx, sled_id)
             .await
@@ -125,15 +153,16 @@ impl MulticastSledClient {
         let membership = Self::membership_for(group, member);
 
         client
-            .instance_join_multicast_group(&instance_id, &membership)
+            .vmm_join_multicast_group(&propolis_id, &membership)
             .await
-            .context("sled-agent instance_join_multicast_group call failed")?;
+            .context("sled-agent vmm_join_multicast_group call failed")?;
 
         debug!(
             opctx.log,
             "subscribed instance to multicast group via sled-agent";
             "member_id" => %member.id,
             "instance_id" => %instance_id,
+            "propolis_id" => %propolis_id,
             "sled_id" => %sled_id,
             "group_ip" => %group.multicast_ip
         );
@@ -154,6 +183,27 @@ impl MulticastSledClient {
     ) -> Result<(), anyhow::Error> {
         let instance_id = InstanceUuid::from_untyped_uuid(member.parent_id);
 
+        let (.., authz_instance) = LookupPath::new(opctx, &self.datastore)
+            .instance_id(member.parent_id)
+            .lookup_for(authz::Action::Read)
+            .await
+            .context("failed to look up instance for multicast unsubscribe")?;
+        let instance_and_vmm = self
+            .datastore
+            .instance_fetch_with_vmm(opctx, &authz_instance)
+            .await
+            .context("failed to fetch instance with active VMM")?;
+        let Some(vmm) = instance_and_vmm.vmm().as_ref() else {
+            debug!(
+                opctx.log,
+                "instance has no active VMM; skipping multicast unsubscribe";
+                "member_id" => %member.id,
+                "instance_id" => %instance_id,
+            );
+            return Ok(());
+        };
+        let propolis_id = PropolisUuid::from_untyped_uuid(vmm.id);
+
         let client = self
             .sled_client(opctx, sled_id)
             .await
@@ -162,15 +212,16 @@ impl MulticastSledClient {
         let membership = Self::membership_for(group, member);
 
         client
-            .instance_leave_multicast_group(&instance_id, &membership)
+            .vmm_leave_multicast_group(&propolis_id, &membership)
             .await
-            .context("sled-agent instance_leave_multicast_group call failed")?;
+            .context("sled-agent vmm_leave_multicast_group call failed")?;
 
         debug!(
             opctx.log,
             "unsubscribed instance from multicast group via sled-agent";
             "member_id" => %member.id,
             "instance_id" => %instance_id,
+            "propolis_id" => %propolis_id,
             "sled_id" => %sled_id,
             "group_ip" => %group.multicast_ip
         );

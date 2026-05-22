@@ -2746,7 +2746,7 @@ impl MulticastGroupReconciler {
             .filter(|p| {
                 matches!(
                     p.status,
-                    omicron_ddm_admin_client::types::PeerStatus::Active
+                    omicron_ddm_admin_client::PeerStatus::Exchange(_)
                 )
             })
             .filter_map(|p| {

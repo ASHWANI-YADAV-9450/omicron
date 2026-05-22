@@ -51,13 +51,11 @@ fi
 # Grab the version of the opte package to install
 OPTE_VERSION="$(cat "$OMICRON_TOP/tools/opte_version")"
 
-# Check for an OPTE override. When set, the desired OPTE version isn't
-# published to the helios pkg repo yet, so we download and install directly
-# from the override p5p built by OPTE CI on buildomat.
+# Source the OPTE override (if any). When OPTE_COMMIT is set, the desired
+# OPTE version isn't published to the helios pkg repo yet, so we install
+# directly from the override p5p built by OPTE CI on buildomat (see the
+# branch on $OPTE_COMMIT below).
 source "$OMICRON_TOP/tools/opte_version_override"
-if [[ "x$OPTE_COMMIT" != "x" ]]; then
-    echo "OPTE override active: installing from p5p for commit $OPTE_COMMIT"
-fi
 
 OMICRON_FROZEN_PKG_COMMENT="OMICRON-PINNED-PACKAGE"
 
@@ -80,14 +78,17 @@ if PKG_FROZEN=$(pkg freeze | grep driver/network/opte); then
 fi
 
 if [[ "x$OPTE_COMMIT" != "x" ]]; then
-    # Install from the override p5p archive built by OPTE CI.
+    # Install from the override p5p archive built by OPTE CI. The p5p
+    # contains exactly one version (built from $OPTE_COMMIT), which
+    # generally won't match the canonical $OPTE_VERSION, so we let pkg
+    # pick the version from the p5p rather than pinning here.
     P5P_URL="https://buildomat.eng.oxide.computer/public/file/oxidecomputer/opte/repo/$OPTE_COMMIT/opte.p5p"
     P5P_PATH="/tmp/opte-override.p5p"
     echo "Downloading override p5p from $P5P_URL"
     curl -fL -o "$P5P_PATH" "$P5P_URL"
 
     RC=0
-    pfexec pkg install -g "$P5P_PATH" "driver/network/opte@$OPTE_VERSION" || RC=$?
+    pfexec pkg install -g "$P5P_PATH" driver/network/opte || RC=$?
     if [[ "$RC" -eq 0 ]]; then
         echo "xde driver installed from override p5p"
     elif [[ "$RC" -eq 4 ]]; then
@@ -100,7 +101,7 @@ if [[ "x$OPTE_COMMIT" != "x" ]]; then
 else
     # Install the published version from the helios pkg repo.
     RC=0
-    pfexec pkg install -v pkg://helios-dev/driver/network/opte@"$OPTE_VERSION" || RC=$?
+    pfexec pkg install -v pkg://helios/driver/network/opte@"$OPTE_VERSION" || RC=$?
     if [[ "$RC" -eq 0 ]]; then
         echo "xde driver installed successfully"
     elif [[ "$RC" -eq 4 ]]; then
@@ -111,10 +112,13 @@ else
     fi
 fi
 
+# Discover the actually-installed version (may differ from $OPTE_VERSION
+# when an override is active) and freeze at that.
+INSTALLED_VERSION=$(pkg info -l driver/network/opte | awk '/^[[:space:]]*Version:/ {print $2}')
 RC=0
-pfexec pkg freeze -c "$OMICRON_FROZEN_PKG_COMMENT" driver/network/opte@"$OPTE_VERSION" || RC=$?
+pfexec pkg freeze -c "$OMICRON_FROZEN_PKG_COMMENT" "driver/network/opte@$INSTALLED_VERSION" || RC=$?
 if [[ "$RC" -ne 0 ]]; then
-    echo "Failed to pin opte package to $OPTE_VERSION"
+    echo "Failed to pin opte package to $INSTALLED_VERSION"
     exit $RC
 fi
 

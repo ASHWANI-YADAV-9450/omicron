@@ -1,5 +1,8 @@
 name: check-opte-ver
 on:
+  # Run on every PR targeting main, regardless of which paths changed, as the
+  # override file may have been set in an earlier commit on the branch. So,
+  # we must check on every PR rather than only when tracked paths change.
   pull_request:
     branches: [main]
 jobs:
@@ -16,11 +19,7 @@ jobs:
       - name: Check OPTE version and rev match
         run: ./tools/ci_check_opte_ver.sh
 
-  # Runs on every PR regardless of paths changed, since the override
-  # file could have been set in an earlier commit and slip through on
-  # an unrelated PR otherwise.
   check-opte-override:
-    if: github.base_ref == 'main'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
