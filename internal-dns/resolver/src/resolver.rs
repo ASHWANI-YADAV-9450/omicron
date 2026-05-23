@@ -365,26 +365,27 @@ impl Resolver {
             "response" => ?response
         );
 
-        let futs = std::iter::repeat((self.log.clone(), self.resolver.clone()))
-            .zip(response.into_iter())
-            .map(|((log, resolver), srv)| async move {
-                let target = srv.target().to_string();
-                let port = srv.port();
-                trace!(
-                    log,
-                    "lookup_all_socket_v6_by_target: looking up SRV target";
-                    "name" => &target,
-                );
-                resolver
-                    .ipv6_lookup(target.clone())
-                    .await
-                    .map(|ips| (target.clone(), ips, port))
-                    .map_err(|err| (target, err))
-            });
+        let futures =
+            std::iter::repeat((self.log.clone(), self.resolver.clone()))
+                .zip(response.into_iter())
+                .map(|((log, resolver), srv)| async move {
+                    let target = srv.target().to_string();
+                    let port = srv.port();
+                    trace!(
+                        log,
+                        "lookup_all_socket_v6_by_target: looking up SRV target";
+                        "name" => &target,
+                    );
+                    resolver
+                        .ipv6_lookup(target.clone())
+                        .await
+                        .map(|ips| (target.clone(), ips, port))
+                        .map_err(|err| (target, err))
+                });
 
         let log = self.log.clone();
         let pairs: Vec<(String, SocketAddrV6)> = futures::future::join_all(
-            futs,
+            futures,
         )
         .await
         .into_iter()

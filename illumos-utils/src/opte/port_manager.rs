@@ -121,6 +121,151 @@ impl PortState {
     }
 }
 
+/// This owns the UDP sockets that hold open NIC multicast MAC filters for
+/// underlay multicast addresses (see [opte#908] for context).
+///
+/// Encapsulated so the leaf-lock invariant is structural rather than
+/// manually enforced: methods on this type take only what they need by
+/// parameter (`underlay_nics`) and have no back-ref to `PortManager` or
+/// `PortManagerInner`. Code inside the locked region cannot reach the other
+/// inner locks because it does not have access to them.
+///
+/// [opte#908]: https://github.com/oxidecomputer/opte/issues/908
+#[derive(Debug)]
+struct MulticastFilterMap {
+    sockets: Mutex<HashMap<Ipv6Addr, UdpSocket>>,
+}
+
+impl MulticastFilterMap {
+    fn new() -> Self {
+        Self { sockets: Mutex::new(HashMap::new()) }
+    }
+
+    /// Join the underlay multicast group `addr` on every NIC in
+    /// `underlay_nics`, holding a UDP socket open per address to keep
+    /// the NIC MAC filter installed.
+    ///
+    /// # Returns
+    ///
+    /// `true` if a socket already exists or was successfully created on
+    /// at least one NIC; `false` otherwise.
+    fn join(
+        &self,
+        log: &Logger,
+        addr: Ipv6Addr,
+        underlay_nics: &[AddrObject],
+    ) -> bool {
+        if underlay_nics.is_empty() {
+            return false;
+        }
+
+        let mut sockets = self.sockets.lock().unwrap();
+        if sockets.contains_key(&addr) {
+            return true;
+        }
+
+        let sock = match UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(
+                    log,
+                    "Failed to bind UDP socket for underlay multicast filter";
+                    "addr" => %addr,
+                    "error" => %e,
+                );
+                return false;
+            }
+        };
+
+        // Minimize the receive buffer.
+        //
+        // This socket exists solely to trigger MAC filter programming. xde
+        // intercepts packets before they reach the socket. The small buffer
+        // limits resource waste if that invariant is ever violated.
+        if let Err(e) = sock.set_nonblocking(true) {
+            warn!(
+                log,
+                "Failed to set underlay multicast socket non-blocking";
+                "addr" => %addr,
+                "error" => %e,
+            );
+        }
+
+        // The kernel may round up from 1 to its own minimum.
+        let _ = nix::sys::socket::setsockopt(
+            &sock,
+            nix::sys::socket::sockopt::RcvBuf,
+            &1,
+        );
+
+        let joined_any = underlay_nics
+            .iter()
+            .filter_map(|nic| {
+                let nic_name = nic.interface();
+                let if_index = nix::net::if_::if_nametoindex(nic_name)
+                    .map_err(|e| {
+                        warn!(
+                            log,
+                            "Failed to resolve underlay NIC index";
+                            "nic" => nic_name,
+                            "error" => %e,
+                        );
+                    })
+                    .ok()?;
+
+                sock.join_multicast_v6(&addr, if_index)
+                    .map_err(|e| {
+                        warn!(
+                            log,
+                            "Failed to join underlay multicast group on NIC";
+                            "addr" => %addr,
+                            "nic" => nic_name,
+                            "if_index" => if_index,
+                            "error" => %e,
+                        );
+                    })
+                    .ok()?;
+
+                debug!(
+                    log,
+                    "Joined underlay multicast group on NIC";
+                    "addr" => %addr,
+                    "nic" => nic_name,
+                    "if_index" => if_index,
+                );
+                Some(())
+            })
+            .count()
+            > 0;
+
+        if joined_any {
+            sockets.insert(addr, sock);
+            true
+        } else {
+            warn!(
+                log,
+                "no NIC joins succeeded for underlay multicast group, \
+                 will retry on next call";
+                "addr" => %addr,
+            );
+            false
+        }
+    }
+
+    /// Drop the UDP socket for an underlay multicast address, removing
+    /// the NIC MAC filter entries.
+    fn leave(&self, log: &Logger, addr: Ipv6Addr) {
+        let mut sockets = self.sockets.lock().unwrap();
+        if sockets.remove(&addr).is_some() {
+            debug!(
+                log,
+                "Removed underlay multicast filter socket";
+                "addr" => %addr,
+            );
+        }
+    }
+}
+
 /// Convert a `MulticastGroupCfg` into OPTE's `SourceFilter`.
 ///
 /// Empty sources maps to ASM (EXCLUDE with no entries, accepting all
@@ -152,6 +297,13 @@ struct PortManagerInner {
     /// Map of all ports and their mutable state, keyed on the interface
     /// Uuid and its kind (which includes the Uuid of the parent instance
     /// or service).
+    ///
+    /// This is held centrally on the port manager (rather than each
+    /// caller threading per-port handles) because per-port state lookup
+    /// is needed by callers that only know the NIC id and kind (e.g.,
+    /// VPC route reconciliation, external IP attach, multicast subscribe
+    /// dispatched from Nexus). The map is also the source of truth for
+    /// "what ports exist" used by listing and rehydration paths.
     ports: Mutex<BTreeMap<(Uuid, NetworkInterfaceKind), PortState>>,
 
     /// Map of all current resolved routes.
@@ -163,16 +315,16 @@ struct PortManagerInner {
     /// IGW IDs are specific to the VPC of each NIC.
     eip_gateways: Mutex<HashMap<Uuid, HashMap<IpAddr, HashSet<Uuid>>>>,
 
-    /// Underlay NIC interface names (e.g., "cxgbe0", "cxgbe1").
+    /// Underlay NIC address objects (e.g., for "cxgbe0", "cxgbe1").
     ///
-    /// Used to program NIC multicast MAC filters via
-    /// `UdpSocket::join_multicast_v6`.
-    // Empty in tests where no real underlay NICs exist.
-    underlay_nics: Vec<String>,
+    /// This is used to program NIC multicast MAC filters via
+    /// [`UdpSocket::join_multicast_v6`].
+    // Note: Empty in tests where no real underlay NICs exist.
+    underlay_nics: Vec<AddrObject>,
 
     /// UDP sockets held open to maintain NIC multicast MAC filters.
     ///
-    /// On T6 hardware the NIC will not deliver multicast frames to
+    /// On Chelsio T6 hardware the NIC will not deliver multicast frames to
     /// xde unless the corresponding multicast MAC filter is programmed.
     /// Joining an IPv6 multicast group on a UDP socket causes the
     /// kernel to call `mac_multicast_add` on the interface, which
@@ -183,11 +335,7 @@ struct PortManagerInner {
     /// Dropping the socket removes the filter.
     ///
     /// See <https://github.com/oxidecomputer/opte/issues/908>.
-    //
-    // Leaf lock: acquiring this while another `PortManagerInner` lock is held
-    // breaks the acyclic graph. The locked region must not call back
-    // into `PortManager`, as `std::sync::Mutex` is non-reentrant.
-    mcast_underlay_sockets: Mutex<HashMap<Ipv6Addr, UdpSocket>>,
+    mcast_underlay_sockets: MulticastFilterMap,
 }
 
 impl PortManagerInner {
@@ -405,10 +553,14 @@ pub struct PortManager {
 impl PortManager {
     /// Create a new manager, for creating OPTE ports.
     ///
-    /// When `underlay_nics` is non-empty, the constructor performs kernel
-    /// I/O: one ioctl to list existing M2P mappings, then one
-    /// `setsockopt(IPV6_JOIN_GROUP)` per mapping per NIC to rehydrate
-    /// multicast MAC filters.
+    /// # Arguments
+    ///
+    /// * `log`: Logger inherited by the manager and its ports.
+    /// * `underlay_ip`: This sled's underlay IPv6 address.
+    /// * `underlay_nics`: Underlay NIC interfaces for multicast MAC
+    ///   filter rehydration. When non-empty, the constructor performs
+    ///   kernel I/O: one ioctl to list existing M2P mappings, then one
+    ///   `setsockopt(IPV6_JOIN_GROUP)` per mapping per NIC.
     pub fn new(
         log: Logger,
         underlay_ip: Ipv6Addr,
@@ -421,11 +573,8 @@ impl PortManager {
             ports: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(Default::default()),
             eip_gateways: Mutex::new(Default::default()),
-            underlay_nics: underlay_nics
-                .iter()
-                .map(|n| n.interface().to_string())
-                .collect(),
-            mcast_underlay_sockets: Mutex::new(HashMap::new()),
+            underlay_nics: underlay_nics.to_vec(),
+            mcast_underlay_sockets: MulticastFilterMap::new(),
         });
 
         let mgr = Self { inner };
@@ -437,12 +586,12 @@ impl PortManager {
         //
         // Eager rehydration occurs here, not a lazy approach: the Nexus
         // convergence loop's `converge_m2p` treats an M2P present on both
-        // DB and sled as already converged and never re-applies `set_mcast_m2p`,
+        // DB and sled as already converged and never reapplies `set_mcast_m2p`,
         // so a missing MAC filter would never be healed by convergence alone.
         //
-        // Cost: one `dump_m2p` ioctl plus one `setsockopt(IPV6_JOIN_GROUP)`
-        // per surviving group per underlay NIC. Bounded by active groups on
-        // this sled and runs only at sled-agent startup.
+        // Cost accrued: one `dump_m2p` ioctl + one `setsockopt(IPV6_JOIN_GROUP)`
+        // per remaining group per underlay NIC. This is bounded by active
+        // groups on this sled and runs only at sled-agent startup.
         mgr.rehydrate_underlay_multicast_filters();
 
         mgr
@@ -476,15 +625,19 @@ impl PortManager {
 
         let mut failed: Vec<String> = Vec::new();
         for mapping in &mappings {
-            if self.join_underlay_multicast_group(mapping.underlay) {
+            if self.inner.mcast_underlay_sockets.join(
+                &self.inner.log,
+                mapping.underlay,
+                &self.inner.underlay_nics,
+            ) {
                 continue;
             }
             // Clear the surviving xde M2P entry so `converge_m2p` sees
             // the gap on its next pass and re-issues `set_mcast_m2p`,
             // which retries the underlay join. Without this, the entry
             // stays in xde and convergence treats it as already
-            // converged, leaving the group black-holed until cycled
-            // inactive→active.
+            // converged, silently dropping traffic for the group until
+            // it is cycled inactive→active.
             let clear_req = ClearMcast2Phys {
                 group: mapping.group,
                 underlay: mapping.underlay,
@@ -493,7 +646,8 @@ impl PortManager {
                 warn!(
                     self.inner.log,
                     "Failed to clear M2P after rehydration join failure, \
-                     group will stay black-holed until convergence retries";
+                     group will silently drop traffic until convergence \
+                     retries";
                     "group" => %mapping.group,
                     "underlay" => %mapping.underlay,
                     "error" => InlineErrorChain::new(&e),
@@ -1064,9 +1218,15 @@ impl PortManager {
 
     /// Install a multicast overlay-to-underlay (M2P) mapping in OPTE.
     ///
-    /// This setter also programs the underlay NIC multicast MAC filters by
-    /// joining the underlay IPv6 multicast group on a UDP socket, ensuring the
-    /// NIC delivers frames to xde. See `mcast_underlay_sockets` docs.
+    /// Also installs the corresponding multicast MAC filter on each underlay
+    /// NIC by joining the underlay IPv6 multicast group on a UDP socket, so
+    /// the NIC delivers frames to xde. See `mcast_underlay_sockets` docs.
+    ///
+    /// Out-of-band state (e.g., set via `opteadm`) is not consulted on this
+    /// path: the xde `set_m2p` ioctl is upsert by group, so any prior entry
+    /// for `req.group` is overwritten. The convergence loop reads xde via
+    /// `list_mcast_m2p` and reconciles against desired state on each pass,
+    /// so even unmanaged entries do not wedge convergence.
     pub fn set_mcast_m2p(&self, req: &Mcast2PhysMapping) -> Result<(), Error> {
         let addr: Ipv6Addr = req.underlay;
 
@@ -1082,7 +1242,46 @@ impl PortManager {
         let hdl = Handle::new()?;
         hdl.set_m2p(&SetMcast2PhysReq { group: req.group.into(), underlay })?;
 
-        self.join_underlay_multicast_group(addr);
+        // In legit scenarios, install the NIC multicast MAC filter via a
+        // UDP socket join. If no NIC accepts the join, roll back the
+        // xde M2P entry so the convergence loop (discovery via `list_mcast_m2p`)
+        // sees the gap on the next pass and retries `set_mcast_m2p`. Without
+        // this rollback mechanism the xde entry would remain and convergence
+        // would treat the mapping as already applied, silently dropping traffic
+        // for this group until the agent restarts or the mapping is cycled.
+        //
+        // In tests / sim mode, `underlay_nics` is empty and there is no
+        // MAC filter to install, so this whole step is skipped.
+        if !self.inner.underlay_nics.is_empty() {
+            let joined = self.inner.mcast_underlay_sockets.join(
+                &self.inner.log,
+                addr,
+                &self.inner.underlay_nics,
+            );
+            if !joined {
+                warn!(
+                    self.inner.log,
+                    "underlay NIC join failed, rolling back xde M2P \
+                     entry to force convergence retry";
+                    "group" => %req.group,
+                    "underlay" => %addr,
+                );
+                if let Err(e) = hdl.clear_m2p(&ClearMcast2PhysReq {
+                    group: req.group.into(),
+                    underlay,
+                }) {
+                    warn!(
+                        self.inner.log,
+                        "failed to roll back xde M2P entry after NIC \
+                         join failure, convergence may still drift";
+                        "group" => %req.group,
+                        "underlay" => %addr,
+                        "error" => %e,
+                    );
+                }
+                return Err(Error::UnderlayMcastJoinFailed(addr));
+            }
+        }
 
         Ok(())
     }
@@ -1109,142 +1308,9 @@ impl PortManager {
             underlay,
         })?;
 
-        self.leave_underlay_multicast_group(addr);
+        self.inner.mcast_underlay_sockets.leave(&self.inner.log, addr);
 
         Ok(())
-    }
-
-    /// Join an underlay IPv6 multicast group on all underlay NICs via a
-    /// UDP socket, programming the NIC's multicast MAC filters.
-    ///
-    /// On T6 hardware the NIC drops multicast frames unless the
-    /// corresponding MAC filter is installed. Joining the group on a
-    /// socket triggers `mac_multicast_add` in the kernel. The socket
-    /// receives no data, as xde intercepts first.
-    ///
-    /// The cxgbe driver supports [at most 336 multicast filter
-    /// entries][cxgbe-mcast-limit] per interface. Beyond that, joins
-    /// will fail and the NIC will not deliver frames for those groups.
-    ///
-    /// Failures are logged but not propagated. The M2P mapping in OPTE
-    /// is the primary requirement, and MAC filter programming is
-    /// best-effort (e.g., NIC transiently unplumbed at boot, cxgbe
-    /// multicast filter table exhausted). See [opte#908] for context.
-    ///
-    /// [cxgbe-mcast-limit]: https://github.com/oxidecomputer/illumos-gate/blob/c43b3b549678498219f87d7bb5882e9a9a904ade/usr/src/uts/common/io/cxgbe/t4nex/t4_mac.c#L759-L765
-    /// [opte#908]: https://github.com/oxidecomputer/opte/issues/908
-    fn join_underlay_multicast_group(&self, addr: Ipv6Addr) -> bool {
-        if self.inner.underlay_nics.is_empty() {
-            return false;
-        }
-
-        let mut sockets = self.inner.mcast_underlay_sockets.lock().unwrap();
-        if sockets.contains_key(&addr) {
-            return true;
-        }
-
-        let sock = match UdpSocket::bind("[::]:0") {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(
-                    self.inner.log,
-                    "Failed to bind UDP socket for underlay multicast filter";
-                    "addr" => %addr,
-                    "error" => %e,
-                );
-                return false;
-            }
-        };
-
-        // Minimize the receive buffer. This socket exists solely to
-        // trigger MAC filter programming. xde intercepts packets before
-        // they reach the socket. The small buffer limits resource waste
-        // if that invariant is ever violated.
-        if let Err(e) = sock.set_nonblocking(true) {
-            warn!(
-                self.inner.log,
-                "Failed to set underlay multicast socket non-blocking";
-                "addr" => %addr,
-                "error" => %e,
-            );
-        }
-        // The kernel may round up from 1 to its own minimum.
-        let _ = unsafe {
-            libc::setsockopt(
-                std::os::unix::io::AsRawFd::as_raw_fd(&sock),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                &1i32 as *const i32 as *const libc::c_void,
-                std::mem::size_of::<i32>() as libc::socklen_t,
-            )
-        };
-
-        let joined_any = self
-            .inner
-            .underlay_nics
-            .iter()
-            .filter_map(|nic_name| {
-                let if_index = nix::net::if_::if_nametoindex(nic_name.as_str())
-                    .map_err(|e| {
-                        warn!(
-                            self.inner.log,
-                            "Failed to resolve underlay NIC index";
-                            "nic" => nic_name,
-                            "error" => %e,
-                        );
-                    })
-                    .ok()?;
-
-                sock.join_multicast_v6(&addr, if_index)
-                    .map_err(|e| {
-                        warn!(
-                            self.inner.log,
-                            "Failed to join underlay multicast group on NIC";
-                            "addr" => %addr,
-                            "nic" => nic_name,
-                            "if_index" => if_index,
-                            "error" => %e,
-                        );
-                    })
-                    .ok()?;
-
-                debug!(
-                    self.inner.log,
-                    "Joined underlay multicast group on NIC";
-                    "addr" => %addr,
-                    "nic" => nic_name,
-                    "if_index" => if_index,
-                );
-                Some(())
-            })
-            .count()
-            > 0;
-
-        if joined_any {
-            sockets.insert(addr, sock);
-            true
-        } else {
-            warn!(
-                self.inner.log,
-                "no NIC joins succeeded for underlay multicast group, \
-                 will retry on next call";
-                "addr" => %addr,
-            );
-            false
-        }
-    }
-
-    /// Drop the UDP socket for an underlay multicast address, removing
-    /// the NIC MAC filter entries.
-    fn leave_underlay_multicast_group(&self, addr: Ipv6Addr) {
-        let mut sockets = self.inner.mcast_underlay_sockets.lock().unwrap();
-        if sockets.remove(&addr).is_some() {
-            debug!(
-                self.inner.log,
-                "Removed underlay multicast filter socket";
-                "addr" => %addr,
-            );
-        }
     }
 
     /// Set multicast forwarding next hops for an underlay group address.
@@ -1895,7 +1961,7 @@ mod tests {
 
     /// Poll `netstat -g` until membership matches `expected`, panicking
     /// on timeout. The kernel should update synchronously on the join
-    /// or leave syscall, but polling absorbs possible transient delay.
+    /// or leave syscall, but polling tolerates any transient delay.
     #[cfg(target_os = "illumos")]
     fn poll_v6_membership(interface: &str, group: &Ipv6Addr, expected: bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2909,8 +2975,9 @@ mod tests {
         logctx.cleanup_successful();
     }
 
-    /// Verify that `set_mcast_m2p` programs underlay NIC multicast MAC
-    /// filters via UDP socket join and that `clear_mcast_m2p` removes them.
+    /// Verify that `set_mcast_m2p` installs the multicast MAC filter on
+    /// each underlay NIC via UDP socket join and that `clear_mcast_m2p`
+    /// removes them.
     ///
     /// Asserts both the in-process `mcast_underlay_sockets` bookkeeping
     /// and kernel-level IPv6 group membership on the underlay interface
@@ -2936,7 +3003,7 @@ mod tests {
         let req =
             sled_agent_types::multicast::Mcast2PhysMapping { group, underlay };
 
-        // Prefligt check: the group must not already be joined on the
+        // Prefligt: the group must not already be joined on the
         // underlay interface.
         assert!(
             !netstat_v6_has_membership(LOOPBACK_IF, &underlay),
@@ -2946,7 +3013,8 @@ mod tests {
         // Set M2P -> socket should be created and kernel should show join.
         manager.set_mcast_m2p(&req).unwrap();
         {
-            let sockets = manager.inner.mcast_underlay_sockets.lock().unwrap();
+            let sockets =
+                manager.inner.mcast_underlay_sockets.sockets.lock().unwrap();
             assert!(
                 sockets.contains_key(&underlay),
                 "Socket should exist after set_mcast_m2p"
@@ -2957,7 +3025,8 @@ mod tests {
         // Setting the same M2P again should be idempotent.
         manager.set_mcast_m2p(&req).unwrap();
         {
-            let sockets = manager.inner.mcast_underlay_sockets.lock().unwrap();
+            let sockets =
+                manager.inner.mcast_underlay_sockets.sockets.lock().unwrap();
             assert_eq!(
                 sockets.len(),
                 1,
@@ -2974,7 +3043,8 @@ mod tests {
             sled_agent_types::multicast::ClearMcast2Phys { group, underlay };
         manager.clear_mcast_m2p(&clear_req).unwrap();
         {
-            let sockets = manager.inner.mcast_underlay_sockets.lock().unwrap();
+            let sockets =
+                manager.inner.mcast_underlay_sockets.sockets.lock().unwrap();
             assert!(
                 !sockets.contains_key(&underlay),
                 "Socket should be removed after clear_mcast_m2p"
@@ -2987,7 +3057,7 @@ mod tests {
 
     /// Verify that rehydration at startup reopens filter sockets for
     /// M2P mappings that survived in mock xde state across a
-    /// PortManager drop (simulating sled-agent restart).
+    /// PortManager drop (which simulates sled-agent restart).
     #[cfg(target_os = "illumos")]
     #[test]
     fn underlay_multicast_mac_filter_rehydration() {
@@ -3006,7 +3076,7 @@ mod tests {
         let req =
             sled_agent_types::multicast::Mcast2PhysMapping { group, underlay };
 
-        // Phase 1: first PortManager sets M2P (populates mock xde state).
+        // First phase: first PortManager sets M2P (populates mock xde state).
         {
             let mgr1 = PortManager::new(
                 logctx.log.clone(),
@@ -3015,7 +3085,8 @@ mod tests {
             );
             mgr1.set_mcast_m2p(&req).unwrap();
             {
-                let sockets = mgr1.inner.mcast_underlay_sockets.lock().unwrap();
+                let sockets =
+                    mgr1.inner.mcast_underlay_sockets.sockets.lock().unwrap();
                 assert!(sockets.contains_key(&underlay));
             }
             poll_v6_membership(LOOPBACK_IF, &underlay, true);
@@ -3035,11 +3106,12 @@ mod tests {
             );
         }
 
-        // Phase 2: new PortManager rehydrates from surviving xde state.
+        // Second phase: new PortManager rehydrates from surviving xde state.
         let mgr2 =
             PortManager::new(logctx.log.clone(), Ipv6Addr::LOCALHOST, &nics);
         {
-            let sockets = mgr2.inner.mcast_underlay_sockets.lock().unwrap();
+            let sockets =
+                mgr2.inner.mcast_underlay_sockets.sockets.lock().unwrap();
             assert!(
                 sockets.contains_key(&underlay),
                 "Rehydration should reopen socket for surviving M2P"
@@ -3075,10 +3147,252 @@ mod tests {
 
         manager.set_mcast_m2p(&req).unwrap();
         {
-            let sockets = manager.inner.mcast_underlay_sockets.lock().unwrap();
+            let sockets =
+                manager.inner.mcast_underlay_sockets.sockets.lock().unwrap();
             assert!(
                 sockets.is_empty(),
                 "No sockets should be created without underlay NICs"
+            );
+        }
+
+        logctx.cleanup_successful();
+    }
+
+    /// Verify that re-setting the same group with a different underlay
+    /// replaces the prior mapping rather than accumulating entries.
+    ///
+    /// This pins the upsert-by-group semantics of the mock's `m2p` map,
+    /// matching xde's `Mcast2Phys` shape. A regression here would surface
+    /// as duplicate entries in `list_mcast_m2p` and prevent the reconciler
+    /// from converging.
+    #[test]
+    fn multicast_m2p_set_replaces_underlay_for_same_group() {
+        let logctx = test_setup_log(
+            "multicast_m2p_set_replaces_underlay_for_same_group",
+        );
+        let manager =
+            PortManager::new(logctx.log.clone(), Ipv6Addr::LOCALHOST, &[]);
+
+        let handle = Handle::new().unwrap();
+        handle.set_xde_underlay("underlay0", "underlay1").unwrap();
+
+        let group: IpAddr = "239.10.10.41".parse().unwrap();
+        let underlay_x: Ipv6Addr = "ff04::a1".parse().unwrap();
+        let underlay_y: Ipv6Addr = "ff04::a2".parse().unwrap();
+
+        manager
+            .set_mcast_m2p(&sled_agent_types::multicast::Mcast2PhysMapping {
+                group,
+                underlay: underlay_x,
+            })
+            .unwrap();
+        manager
+            .set_mcast_m2p(&sled_agent_types::multicast::Mcast2PhysMapping {
+                group,
+                underlay: underlay_y,
+            })
+            .unwrap();
+
+        let mappings: Vec<_> = manager
+            .list_mcast_m2p()
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.group == group)
+            .collect();
+        assert_eq!(
+            mappings.len(),
+            1,
+            "expected a single mapping for group after re-set, got {mappings:?}",
+        );
+        assert_eq!(mappings[0].underlay, underlay_y);
+
+        // Cleanup so other tests sharing the static OPTE_STATE start clean.
+        manager
+            .clear_mcast_m2p(&sled_agent_types::multicast::ClearMcast2Phys {
+                group,
+                underlay: underlay_y,
+            })
+            .unwrap();
+
+        logctx.cleanup_successful();
+    }
+
+    /// Verify that `clear_mcast_m2p` with a mismatched underlay is a
+    /// noop, preserving the prior mapping. This pins the requirement
+    /// that `clear_mcast_m2p` only removes the entry when both `group`
+    /// and `underlay` match.
+    #[test]
+    fn multicast_m2p_clear_mismatched_underlay_is_noop() {
+        let logctx =
+            test_setup_log("multicast_m2p_clear_mismatched_underlay_is_noop");
+        let manager =
+            PortManager::new(logctx.log.clone(), Ipv6Addr::LOCALHOST, &[]);
+
+        let handle = Handle::new().unwrap();
+        handle.set_xde_underlay("underlay0", "underlay1").unwrap();
+
+        let group: IpAddr = "239.10.10.42".parse().unwrap();
+        let underlay_x: Ipv6Addr = "ff04::b1".parse().unwrap();
+        let underlay_z: Ipv6Addr = "ff04::b2".parse().unwrap();
+
+        manager
+            .set_mcast_m2p(&sled_agent_types::multicast::Mcast2PhysMapping {
+                group,
+                underlay: underlay_x,
+            })
+            .unwrap();
+
+        // Clear with a different underlay than was set (not removing the
+        // original mapping).
+        manager
+            .clear_mcast_m2p(&sled_agent_types::multicast::ClearMcast2Phys {
+                group,
+                underlay: underlay_z,
+            })
+            .unwrap();
+
+        let mappings: Vec<_> = manager
+            .list_mcast_m2p()
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.group == group)
+            .collect();
+        assert_eq!(
+            mappings.len(),
+            1,
+            "mismatched clear should be a noop, expected mapping to remain",
+        );
+        assert_eq!(mappings[0].underlay, underlay_x);
+
+        // Cleanup for shared static OPTE_STATE.
+        manager
+            .clear_mcast_m2p(&sled_agent_types::multicast::ClearMcast2Phys {
+                group,
+                underlay: underlay_x,
+            })
+            .unwrap();
+
+        logctx.cleanup_successful();
+    }
+
+    /// Verify that `set_mcast_m2p` rejects an underlay address outside the
+    /// admin-local multicast subnet (ff04::/16) with the proper error.
+    #[test]
+    fn multicast_m2p_set_rejects_non_admin_local_underlay() {
+        let logctx = test_setup_log(
+            "multicast_m2p_set_rejects_non_admin_local_underlay",
+        );
+        let manager =
+            PortManager::new(logctx.log.clone(), Ipv6Addr::LOCALHOST, &[]);
+
+        let handle = Handle::new().unwrap();
+        handle.set_xde_underlay("underlay0", "underlay1").unwrap();
+
+        let group: IpAddr = "239.10.10.51".parse().unwrap();
+        let bad_underlay: Ipv6Addr = "fd00::1".parse().unwrap();
+
+        let err = manager
+            .set_mcast_m2p(&sled_agent_types::multicast::Mcast2PhysMapping {
+                group,
+                underlay: bad_underlay,
+            })
+            .expect_err("non-admin-local underlay must be rejected");
+        assert!(
+            matches!(err, Error::InvalidMcastUnderlay(addr) if addr == bad_underlay),
+            "expected InvalidMcastUnderlay({bad_underlay}), got {err:?}",
+        );
+
+        logctx.cleanup_successful();
+    }
+
+    /// Verify that `clear_mcast_m2p` rejects an underlay address outside
+    /// the admin-local multicast subnet (ff04::/16) with the proper error.
+    #[test]
+    fn multicast_m2p_clear_rejects_non_admin_local_underlay() {
+        let logctx = test_setup_log(
+            "multicast_m2p_clear_rejects_non_admin_local_underlay",
+        );
+        let manager =
+            PortManager::new(logctx.log.clone(), Ipv6Addr::LOCALHOST, &[]);
+
+        let handle = Handle::new().unwrap();
+        handle.set_xde_underlay("underlay0", "underlay1").unwrap();
+
+        let group: IpAddr = "239.10.10.52".parse().unwrap();
+        let bad_underlay: Ipv6Addr = "fd00::2".parse().unwrap();
+
+        let err = manager
+            .clear_mcast_m2p(&sled_agent_types::multicast::ClearMcast2Phys {
+                group,
+                underlay: bad_underlay,
+            })
+            .expect_err("non-admin-local underlay must be rejected");
+        assert!(
+            matches!(err, Error::InvalidMcastUnderlay(addr) if addr == bad_underlay),
+            "expected InvalidMcastUnderlay({bad_underlay}), got {err:?}",
+        );
+
+        logctx.cleanup_successful();
+    }
+
+    /// Verify that when the NIC multicast MAC filter join fails (no NIC
+    /// accepts the join), `set_mcast_m2p` rolls back the xde M2P entry
+    /// and returns the proper error.
+    ///
+    /// Without rollback the xde entry would stay present and the
+    /// `list_mcast_m2p`-checked convergence loop would treat the mapping
+    /// as already applied, silently dropping traffic for the group.
+    ///
+    /// We force the failure by handing PortManager an `AddrObject`
+    /// whose interface name does not exist on the host, so every
+    /// per-NIC `nix::if_nametoindex` lookup fails and the join returns
+    /// false.
+    #[cfg(target_os = "illumos")]
+    #[test]
+    fn multicast_m2p_set_rolls_back_on_nic_join_failure() {
+        let logctx =
+            test_setup_log("multicast_m2p_set_rolls_back_on_nic_join_failure");
+        // Fake NIC name that `if_nametoindex` will reject. `AddrObject`
+        // only validates that the name contains no slashes, so this
+        // constructs fine.
+        let nics = vec![
+            AddrObject::new_control("nonexistent_xyz_nic_for_test").unwrap(),
+        ];
+        let manager =
+            PortManager::new(logctx.log.clone(), Ipv6Addr::LOCALHOST, &nics);
+
+        let handle = Handle::new().unwrap();
+        handle.set_xde_underlay("underlay0", "underlay1").unwrap();
+
+        let group: IpAddr = "239.10.10.61".parse().unwrap();
+        let underlay: Ipv6Addr = "ff04::c1".parse().unwrap();
+        let req =
+            sled_agent_types::multicast::Mcast2PhysMapping { group, underlay };
+
+        let err = manager
+            .set_mcast_m2p(&req)
+            .expect_err("set_mcast_m2p must fail when every NIC join fails");
+        assert!(
+            matches!(err, Error::UnderlayMcastJoinFailed(addr) if addr == underlay),
+            "expected UnderlayMcastJoinFailed({underlay}), got {err:?}",
+        );
+
+        // The xde M2P entry must have been rolled back so the
+        // convergence loop sees the gap and retries on the next pass.
+        let listed =
+            manager.list_mcast_m2p().expect("list_mcast_m2p succeeds in mock");
+        assert!(
+            !listed.iter().any(|m| m.group == group),
+            "xde M2P entry must be rolled back after join failure, found {listed:?}",
+        );
+
+        // No socket should be present either.
+        {
+            let sockets =
+                manager.inner.mcast_underlay_sockets.sockets.lock().unwrap();
+            assert!(
+                !sockets.contains_key(&underlay),
+                "no filter socket should exist after join failure",
             );
         }
 

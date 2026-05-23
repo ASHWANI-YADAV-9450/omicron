@@ -721,12 +721,7 @@ impl SledAgentApi for SledAgentImpl {
         let membership = body.into_inner();
         sa.latencies()
             .instrument_dropshot_handler(&rqctx, async {
-                let Some(instance_id) =
-                    sa.instance_id_for_propolis(propolis_id).await?
-                else {
-                    return Ok(HttpResponseUpdatedNoContent());
-                };
-                sa.vmm_join_multicast_group(instance_id, &membership).await?;
+                sa.vmm_join_multicast_group(propolis_id, &membership).await?;
                 Ok(HttpResponseUpdatedNoContent())
             })
             .await
@@ -742,12 +737,7 @@ impl SledAgentApi for SledAgentImpl {
         let membership = body.into_inner();
         sa.latencies()
             .instrument_dropshot_handler(&rqctx, async {
-                let Some(instance_id) =
-                    sa.instance_id_for_propolis(propolis_id).await?
-                else {
-                    return Ok(HttpResponseUpdatedNoContent());
-                };
-                sa.vmm_leave_multicast_group(instance_id, &membership).await?;
+                sa.vmm_leave_multicast_group(propolis_id, &membership).await?;
                 Ok(HttpResponseUpdatedNoContent())
             })
             .await
@@ -771,13 +761,7 @@ impl SledAgentApi for SledAgentImpl {
         };
         sa.latencies()
             .instrument_dropshot_handler(&rqctx, async {
-                let Some(instance_id) =
-                    sa.instance_id_for_propolis(propolis_id).await?
-                else {
-                    // No registered VMM means no OPTE port to update.
-                    return Ok(HttpResponseUpdatedNoContent());
-                };
-                sa.vmm_join_multicast_group(instance_id, &membership).await?;
+                sa.vmm_join_multicast_group(propolis_id, &membership).await?;
                 Ok(HttpResponseUpdatedNoContent())
             })
             .await
@@ -801,12 +785,7 @@ impl SledAgentApi for SledAgentImpl {
         };
         sa.latencies()
             .instrument_dropshot_handler(&rqctx, async {
-                let Some(instance_id) =
-                    sa.instance_id_for_propolis(propolis_id).await?
-                else {
-                    return Ok(HttpResponseUpdatedNoContent());
-                };
-                sa.vmm_leave_multicast_group(instance_id, &membership).await?;
+                sa.vmm_leave_multicast_group(propolis_id, &membership).await?;
                 Ok(HttpResponseUpdatedNoContent())
             })
             .await

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Multicast-specific Nexus integration test helpers.
+//! Multicast-specific Nexus integration test functionality.
 //!
 //! Wraps the long-running sim instances exposed by the test starter
 //! (`DdmInstance`) with function-style helpers that synchronize them
@@ -34,29 +34,29 @@ const READY_TIMEOUT: Duration = Duration::from_secs(120);
 ///
 /// The multicast reconciler prefers DDM peer topology and falls back to
 /// inventory only when DDM is empty or unreachable. Production runs the
-/// real `ddmd`, which populates peers; tests run the in-process
+/// real `ddmd`, which populates peers. Tests run the in-process
 /// `DdmInstance` simulator, which starts with an empty peer table.
 ///
 /// This util synthesizes the production primary path: it waits for
 /// inventory to report SP entries for every in-service sled, looks up
-/// each sled's `sp_slot` from inventory the same way the reconciler's
-/// fallback does (`find_sp_for_sled` matches by serial number), and
-/// injects a peer per switch with the synthetic interface name
-/// `tfportrear<sp_slot>_0` matching `parse_ddm_if_name_to_port`'s
-/// expected format and the rear port the inventory fallback would
-/// resolve to.
+/// each sled's `sp_slot` from inventory by matching SP records on
+/// serial number (the same join the reconciler's inventory fallback
+/// performs), and injects a peer per switch with the synthetic
+/// interface name `tfportrear<sp_slot>_0` matching the format the
+/// members reconciler parses for DDM peers and the rear port the
+/// inventory fallback would resolve to.
 ///
 /// Both paths agree on port info by construction. Deriving `sp_slot`
 /// from the same inventory the fallback uses guarantees that toggling
 /// between the primary path and the fallback yields an identical
 /// sled-to-port mapping.
 ///
-/// `DdmInstance::set_peers` has replace semantics, so calling this
-/// multiple times always yields a fresh map. Removed sleds drop and
-/// new ones appear.
+/// `DdmInstance::set_peers` mutates the in-process simulator's peer
+/// table with replace semantics, so calling this multiple times always
+/// yields a fresh map. Removed sleds drop and new ones appear.
 ///
 /// Tests that explicitly want to exercise the inventory fallback should
-/// follow this call with [`clear_ddm_peers`] (or skip the helper entirely).
+/// follow this call with [`clear_ddm_peers`] (or skip entirely).
 pub async fn populate_ddm_peers<N: NexusServer>(
     cptestctx: &ControlPlaneTestContext<N>,
 ) {
@@ -71,82 +71,71 @@ pub async fn populate_ddm_peers<N: NexusServer>(
     let current_ids: BTreeSet<uuid::Uuid> =
         sleds.iter().map(|sled| sled.id().into_untyped_uuid()).collect();
 
-    // Snapshot the cache without holding the lock across the inventory
-    // wait. On a hit, we're done; on a miss we drop the lock, do the
-    // wait + build, then take the lock again to publish. Concurrent
-    // misses may each build their own (idempotent) `PeerMap`; last
-    // writer wins, which is harmless because builds converge on the
-    // same answer for a given sled-set.
-    let cached = cptestctx.multicast_ddm_peers.lock().unwrap().clone();
-    let peers = match cached {
-        Some((ids, peers)) if ids == current_ids => peers,
-        _ => {
-            // Wait until inventory has both a sled-agent record and an
-            // SP entry for every in-service sled, then capture that
-            // collection so we can resolve `sp_slot` per sled below.
-            let expected_serials: HashSet<String> = sleds
-                .iter()
-                .map(|sled| sled.serial_number().to_string())
-                .collect();
-            let expected_sled_ids: HashSet<uuid::Uuid> =
-                current_ids.iter().copied().collect();
-            let collection = wait_for_inventory_with_sleds(
-                cptestctx,
-                &expected_sled_ids,
-                &expected_serials,
-            )
-            .await;
+    // Rebuild the peer map every call rather than caching it. The map
+    // depends on each sled's current `sp_slot` (line below), so a test
+    // that changes inventory topology for the same sled set must see
+    // the new mapping. A cache keyed only by sled-id set would mask
+    // that. Capturing the full inventory dependency in a cache key
+    // requires running the inventory wait anyway, which is what the
+    // cache was meant to avoid.
 
-            // Build the peer map. Match SPs to sleds by serial number
-            // in the same way the reconciler's inventory fallback does.
-            // The synthetic interface name `tfportrear<sp_slot>_0`
-            // round-trips through our parser to the same rear port the
-            // fallback would resolve to.
-            let new_peers: PeerMap = sleds
+    // Wait until inventory has both a sled-agent record and an SP
+    // entry for every in-service sled, then capture that collection so
+    // we can resolve `sp_slot` per sled below.
+    let expected_serials: HashSet<String> =
+        sleds.iter().map(|sled| sled.serial_number().to_string()).collect();
+    let expected_sled_ids: HashSet<uuid::Uuid> =
+        current_ids.iter().copied().collect();
+    let collection = wait_for_inventory_with_sleds(
+        cptestctx,
+        &expected_sled_ids,
+        &expected_serials,
+    )
+    .await;
+
+    // Build the peer map. Match SPs to sleds by serial number in the
+    // same way the reconciler's inventory fallback does. The synthetic
+    // interface name `tfportrear<sp_slot>_0` round-trips through our
+    // parser to the same rear port the fallback would resolve to.
+    let peers: PeerMap = sleds
+        .iter()
+        .map(|sled| {
+            let sp = collection
+                .sps
                 .iter()
-                .map(|sled| {
-                    let sp = collection
-                        .sps
-                        .iter()
-                        .find(|(bb, _)| {
-                            bb.serial_number == sled.serial_number()
-                                && bb.part_number == sled.part_number()
-                        })
-                        .or_else(|| {
-                            collection.sps.iter().find(|(bb, _)| {
-                                bb.serial_number == sled.serial_number()
-                            })
-                        })
-                        .map(|(_, sp)| sp)
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "no inventory SP entry for sled {} (serial \
-                                 {}); inventory subset check should have \
-                                 caught this",
-                                sled.id(),
-                                sled.serial_number(),
-                            )
-                        });
-                    let host = sled.serial_number().to_string();
-                    let if_name = format!("tfportrear{}_0", sp.sp_slot);
-                    (
-                        host.clone(),
-                        sim_peer_info(
-                            sled.ip(),
-                            &host,
-                            &if_name,
-                            0, // kind: 0 = server router
-                            SimPeerStatus::Active,
-                        ),
-                    )
+                .find(|(bb, _)| {
+                    bb.serial_number == sled.serial_number()
+                        && bb.part_number == sled.part_number()
                 })
-                .collect();
-
-            *cptestctx.multicast_ddm_peers.lock().unwrap() =
-                Some((current_ids, new_peers.clone()));
-            new_peers
-        }
-    };
+                .or_else(|| {
+                    collection.sps.iter().find(|(bb, _)| {
+                        bb.serial_number == sled.serial_number()
+                    })
+                })
+                .map(|(_, sp)| sp)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no inventory SP entry for sled {} (serial \
+                         {}); inventory subset check should have \
+                         caught this",
+                        sled.id(),
+                        sled.serial_number(),
+                    )
+                });
+            let host = sled.serial_number().to_string();
+            let if_name = format!("tfportrear{}_0", sp.sp_slot);
+            (
+                host.clone(),
+                sim_peer_info(
+                    sled.ip(),
+                    &host,
+                    &if_name,
+                    0, // kind: 0 = server router
+                    SimPeerStatus::Active,
+                ),
+            )
+        })
+        .collect();
 
     // Iterate switches in `SwitchSlot` order so log output across test
     // passes is deterministic. `set_peers` has replace semantics, so
@@ -160,11 +149,10 @@ pub async fn populate_ddm_peers<N: NexusServer>(
 
 /// Clear every switch zone's `DdmInstance` peer table.
 ///
-/// Use in tests that exercise `fetch_sled_mapping_from_inventory`.
-///
-/// The reconciler treats an empty DDM peer response as having "no live topology",
-/// which forces the inventory lookup production uses when DDM is genuinely
-/// down.
+/// Use in tests that want to exercise the reconciler's inventory
+/// fallback path. The reconciler treats an empty DDM peer response as
+/// "no live topology" and falls back to the inventory + DPD backplane
+/// mapping production uses when DDM is genuinely down.
 pub fn clear_ddm_peers<N: NexusServer>(cptestctx: &ControlPlaneTestContext<N>) {
     for ddm in cptestctx.ddm.values() {
         ddm.set_peers(PeerMap::new());

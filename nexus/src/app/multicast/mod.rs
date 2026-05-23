@@ -196,8 +196,9 @@ impl super::Nexus {
     /// multicast pool linked to the caller's silo.
     ///
     /// Note: SSM validation is done at member join time, not group creation.
-    /// Groups don't store sources directly; sources are per-member. The group's
-    /// `source_ips` view field shows the union of all active member sources.
+    /// Groups don't store sources directly. Sources are per-member. The
+    /// group's `source_ips` view field shows the union of all active member
+    /// sources.
     pub(crate) async fn multicast_group_create(
         &self,
         opctx: &OpContext,
@@ -343,7 +344,7 @@ impl super::Nexus {
     /// # Authorization
     ///
     /// Requires `Modify` on the instance. Groups are fleet-scoped resources
-    /// readable by any authenticated user; authorization is enforced on the
+    /// readable by any authenticated user. Authorization is enforced on the
     /// instance being attached.
     ///
     /// # Behavior

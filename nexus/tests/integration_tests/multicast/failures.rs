@@ -1,8 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
-//
-// Copyright 2026 Oxide Computer Company
 
 //! Integration tests for multicast group failure and recovery scenarios.
 //!
@@ -215,14 +213,15 @@ async fn test_dpd_failure_during_active_state(
 /// - Group stays in Deleting state (cannot complete cleanup)
 /// - After DPD recovery, deletion completes
 ///
-/// This also exercises a partial-cleanup retry invariant. The deletion path
-/// in `process_deleting_external_group` is sequential (MRIB withdrawal, sled
-/// M2P/forwarding clear, DPD cleanup, DB delete) and bails on first failure.
-/// With DPD stopped, MGD-side MRIB removal succeeds and DPD removal fails,
-/// so the group stays in "Deleting". After DPD recovery the next reconciler
-/// pass must re-issue MRIB removals on already-empty routes without erroring,
-/// which depends on `mg_admin_client::static_remove_mcast_route` being
-/// idempotent (verified at the RDB layer in maghemite).
+/// This also exercises a partial-cleanup retry invariant. The deletion
+/// path for groups in "Deleting" is sequential (MRIB withdrawal, sled
+/// M2P/forwarding clear, DPD cleanup, DB delete) and bails on first
+/// failure. With DPD stopped, MGD-side MRIB removal succeeds and DPD
+/// removal fails, so the group stays in "Deleting". After DPD recovery
+/// the next reconciler pass must re-issue MRIB removals on already-empty
+/// routes without erroring, which depends on
+/// `mg_admin_client::static_remove_mcast_route` being idempotent
+/// (verified at the RDB layer in maghemite).
 #[nexus_test]
 async fn test_dpd_failure_during_deleting_state(
     cptestctx: &ControlPlaneTestContext,

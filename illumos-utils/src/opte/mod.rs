@@ -45,7 +45,7 @@ use std::net::Ipv6Addr;
 // `omicron_common::api::external::Vni::DEFAULT_MULTICAST_VNI` live in sibling
 // crates that cannot reference each other's constant. They must stay
 // numerically equal: the MRIB, M2P mappings, and OPTE all route on this
-// value, so any divergence would black-hole multicast traffic.
+// value, so any divergence would silently drop multicast traffic.
 const _: () = assert!(
     oxide_vpc::api::DEFAULT_MULTICAST_VNI
         == omicron_common::api::external::Vni::DEFAULT_MULTICAST_VNI.as_u32(),

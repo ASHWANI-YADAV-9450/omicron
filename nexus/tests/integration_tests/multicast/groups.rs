@@ -1,8 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
-//
-// Copyright 2025 Oxide Computer Company
 
 //! Integration tests for multicast group APIs and IP pool operations.
 //!
@@ -1275,8 +1273,8 @@ async fn test_ssm_source_ip_behavior(cptestctx: &ControlPlaneTestContext) {
 /// produced by [`compute_sources_for_dpd`] when any ASM member has empty
 /// `source_ips`). `Some(sorted)` is the (S,G) union written by Nexus.
 ///
-/// `IpSrc::Any` entries are automatically filtered out. Nexus only emits
-/// `IpSrc::Exact` today.
+/// [`dpd_types::IpSrc::Any`] entries are automatically filtered out.
+/// Nexus only emits [`dpd_types::IpSrc::Exact`] today.
 async fn dpd_external_source_filter(
     cptestctx: &ControlPlaneTestContext,
     multicast_ip: IpAddr,

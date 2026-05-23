@@ -4,7 +4,7 @@
 
 //! Mock / dummy versions of the OPTE module, for non-illumos platforms.
 //!
-//! Most methods are either `unimplemented!()` or silent no-ops.
+//! Most methods are either `unimplemented!()` or silent noops.
 //! Multicast subscribe/unsubscribe is an exception, as it maintains real
 //! in-memory state because port manager tests assert on subscription contents.
 
@@ -37,6 +37,7 @@ use oxide_vpc::api::SourceFilter;
 use oxide_vpc::api::VpcCfg;
 use sled_agent_types::inventory::NetworkInterfaceKind;
 use slog::Logger;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::IpAddr;
@@ -94,6 +95,12 @@ pub enum Error {
         "address {0} is not within the underlay multicast subnet (ff04::/16)"
     )]
     InvalidMcastUnderlay(std::net::Ipv6Addr),
+
+    #[error(
+        "failed to install NIC multicast MAC filter for underlay {0}, \
+         caller should retry"
+    )]
+    UnderlayMcastJoinFailed(std::net::Ipv6Addr),
 }
 
 pub fn initialize_xde_driver(
@@ -198,11 +205,12 @@ pub(crate) struct PortData {
 pub(crate) struct State {
     pub ports: HashMap<String, PortData>,
     pub underlay_initialized: bool,
-    /// Multicast-to-physical mappings, keyed on (group, underlay).
+    /// Multicast-to-physical mappings, keyed by group.
     ///
     /// Persisted across [`Handle`] lifetimes to simulate xde kernel state
-    /// surviving sled-agent restarts.
-    pub m2p: Vec<(oxide_vpc::api::IpAddr, MulticastUnderlay)>,
+    /// surviving sled-agent restarts. Mirrors the upsert-by-group
+    /// semantics of xde's `Mcast2Phys`.
+    pub m2p: BTreeMap<oxide_vpc::api::IpAddr, MulticastUnderlay>,
 }
 
 const NO_RESPONSE: NoResp = NoResp { unused: 99 };
@@ -213,7 +221,7 @@ fn opte_state() -> &'static Mutex<State> {
         Mutex::new(State {
             ports: HashMap::new(),
             underlay_initialized: false,
-            m2p: Vec::new(),
+            m2p: BTreeMap::new(),
         })
     })
 }
@@ -391,9 +399,8 @@ impl Handle {
     /// Set a multicast-to-physical mapping.
     pub fn set_m2p(&self, req: &SetMcast2PhysReq) -> Result<NoResp, OpteError> {
         let mut state = opte_state().lock().unwrap();
-        // Deduplicate by replacing existing entry for the same group.
-        state.m2p.retain(|(g, _)| *g != req.group);
-        state.m2p.push((req.group, req.underlay));
+        // Upsert: replaces any existing entry for the same group.
+        state.m2p.insert(req.group, req.underlay);
         Ok(NO_RESPONSE)
     }
 
@@ -403,7 +410,9 @@ impl Handle {
         req: &ClearMcast2PhysReq,
     ) -> Result<NoResp, OpteError> {
         let mut state = opte_state().lock().unwrap();
-        state.m2p.retain(|(g, u)| !(*g == req.group && *u == req.underlay));
+        if state.m2p.get(&req.group) == Some(&req.underlay) {
+            state.m2p.remove(&req.group);
+        }
         Ok(NO_RESPONSE)
     }
 

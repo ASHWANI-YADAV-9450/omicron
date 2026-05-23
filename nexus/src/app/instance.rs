@@ -1157,34 +1157,6 @@ impl super::Nexus {
         // Activate multicast reconciler to handle switch-level changes
         self.background_tasks.task_multicast_reconciler.activate();
 
-        if let Err(e) = self
-            .instance_request_state(
-                opctx,
-                state.instance(),
-                state.vmm(),
-                InstanceStateChangeRequest::Stop,
-            )
-            .await
-        {
-            if let (InstanceStateChangeError::SledAgent(inner), Some(vmm)) =
-                (&e, state.vmm())
-            {
-                if let Some(reason) = inner.vmm_failure_reason() {
-                    let _ = self
-                        .mark_vmm_failed(
-                            opctx,
-                            authz_instance,
-                            vmm,
-                            inner,
-                            reason,
-                        )
-                        .await;
-                }
-            }
-
-            return Err(e);
-        }
-
         self.db_datastore
             .instance_fetch_with_vmm(opctx, &authz_instance)
             .await

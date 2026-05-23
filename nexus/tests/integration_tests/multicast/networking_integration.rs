@@ -1040,17 +1040,20 @@ async fn test_multicast_multi_sled_m2p_propagation(
     // instance on any sled may send to a multicast group; without the
     // M2P mapping OPTE's overlay layer silently drops the packet.
     // Forwarding entries let sender sleds replicate to member sleds.
+    //
+    // After the member reaches "Joined", the reconciler may need an
+    // additional pass to push M2P/forwarding: during
+    // reconcile_member_states, propagate_m2p_and_forwarding may see
+    // member_sleds=0 (member still "Joining" in DB), so the actual
+    // push happens in reconcile_active_groups. Drive that pass once
+    // here, then poll per-sled state without reactivating.
+    activate_multicast_reconciler(&cptestctx.lockstep_client).await;
+
     for (i, sled_agent) in cptestctx.sled_agents.iter().enumerate() {
         let agent = sled_agent.sled_agent();
 
-        // Wait for M2P on every sled. The reconciler may need an
-        // additional pass after the member reaches "Joined": during
-        // reconcile_member_states, propagate_m2p_and_forwarding may
-        // see member_sleds=0 (member still "Joining" in DB), so the
-        // actual push happens in reconcile_active_groups or the next
-        // full pass.
-        activate_then_wait_for_condition(
-            &cptestctx.lockstep_client,
+        // Wait for M2P on every sled.
+        wait_for_condition(
             || async {
                 let m2p = agent.m2p_mappings.lock().unwrap();
                 if m2p.contains(&(multicast_ip, underlay_ipv6)) {
@@ -1071,8 +1074,7 @@ async fn test_multicast_multi_sled_m2p_propagation(
         // one sled, the hosting sled's forwarding has no next hops
         // (local delivery via subscription). Non-hosting sleds list
         // the hosting sled as a next hop so senders can reach it.
-        activate_then_wait_for_condition(
-            &cptestctx.lockstep_client,
+        wait_for_condition(
             || async {
                 let fwd = agent.mcast_fwd.lock().unwrap();
                 if fwd.contains_key(&underlay_ipv6) {
@@ -1363,6 +1365,9 @@ async fn test_multicast_cross_sled_forwarding(
 
     // Wait for forwarding entries on both sleds, then verify each sled's
     // forwarding lists exactly the other sled (not itself).
+    //
+    // Both members are already "Joined" by this point, so one reconciler
+    // pass computes both sleds' next-hop sets.
     let agent_a = cptestctx.sled_agents[0].sled_agent();
     let agent_b = cptestctx.sled_agents[1].sled_agent();
 
@@ -1607,10 +1612,13 @@ async fn test_multicast_cold_start_reestablishment(
     // Verify MRIB route re-established after cold start.
     assert_mrib_route_exists(cptestctx, multicast_ip).await;
 
+    // Drive one pass so the per-sled polls below honor the
+    // single-pass contract (same reason as the join path above).
+    activate_multicast_reconciler(&cptestctx.lockstep_client).await;
+
     // Verify M2P and forwarding re-established on all sleds.
     for (i, sled_agent) in all_sled_agents.iter().enumerate() {
-        activate_then_wait_for_condition(
-            &cptestctx.lockstep_client,
+        wait_for_condition(
             || async {
                 let m2p = sled_agent.m2p_mappings.lock().unwrap();
                 if m2p.contains(&(multicast_ip, underlay_ipv6)) {
@@ -1627,8 +1635,7 @@ async fn test_multicast_cold_start_reestablishment(
             panic!("Sled {i} M2P not re-established within timeout: {e:?}")
         });
 
-        activate_then_wait_for_condition(
-            &cptestctx.lockstep_client,
+        wait_for_condition(
             || async {
                 let fwd = sled_agent.mcast_fwd.lock().unwrap();
                 if fwd.contains_key(&underlay_ipv6) {

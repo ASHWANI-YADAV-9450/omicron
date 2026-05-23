@@ -4,8 +4,8 @@
 
 //! Version `MCAST_M2P_FORWARDING` of the Sled Agent API.
 //!
-//! Adds multicast-to-physical mapping and forwarding types, and moves the
-//! multicast subscription endpoints from VMM-keyed to instance-keyed.
+//! This version adds multicast-to-physical (M2P) mapping and forwarding
+//! endpoints, and flattens the VMM-keyed multicast subscription bodies
+//! from `InstanceMulticastBody` to `InstanceMulticastMembership`.
 
-pub mod instance;
 pub mod multicast;

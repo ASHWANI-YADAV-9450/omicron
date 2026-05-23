@@ -864,6 +864,11 @@ impl SledAgent {
         propolis_id: PropolisUuid,
         membership: &InstanceMulticastMembership,
     ) -> Result<(), Error> {
+        if !self.vmms.contains_key(&propolis_id.into_untyped_uuid()).await {
+            return Err(Error::internal_error(
+                "can't alter multicast membership for VMM that's not registered",
+            ));
+        }
         let mut groups = self.instance_multicast_groups.lock().unwrap();
         groups.entry(propolis_id).or_default().insert(membership.clone());
         Ok(())
@@ -874,6 +879,11 @@ impl SledAgent {
         propolis_id: PropolisUuid,
         membership: &InstanceMulticastMembership,
     ) -> Result<(), Error> {
+        if !self.vmms.contains_key(&propolis_id.into_untyped_uuid()).await {
+            return Err(Error::internal_error(
+                "can't alter multicast membership for VMM that's not registered",
+            ));
+        }
         let mut groups = self.instance_multicast_groups.lock().unwrap();
         groups.entry(propolis_id).or_default().remove(membership);
         Ok(())

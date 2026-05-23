@@ -1,8 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/
-//
-// Copyright 2025 Oxide Computer Company
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Tests multicast group + instance integration.
 //!
@@ -1895,8 +1893,8 @@ async fn test_instance_delete_preserves_other_memberships(
     assert_eq!(group.state, "Active");
 
     // Per-switch DPD updates lag the member-list change. Poll until
-    // every switch returns to its pre-delete state: A still on the
-    // shared sled, C on its own.
+    // every switch returns to its pre-deletion state ~ A's membership still on
+    // the shared sled and C's on its own.
     let rear_ports_after = wait_for_condition(
         || async {
             let by_switch = collect_rear_ports_by_switch().await;
@@ -1920,7 +1918,7 @@ async fn test_instance_delete_preserves_other_memberships(
 
     assert_mrib_route_exists(cptestctx, multicast_ip).await;
 
-    // Cleanup: deleting A and C drops both rear ports and tears down
+    // Cleanup: deleting A and C instances drops both rear ports and tears down
     // the group.
     cleanup_instances(
         cptestctx,

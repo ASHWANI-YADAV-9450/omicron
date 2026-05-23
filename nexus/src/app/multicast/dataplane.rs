@@ -38,7 +38,7 @@
 //!
 //! [`UNDERLAY_MULTICAST_SUBNET`]: omicron_common::address::UNDERLAY_MULTICAST_SUBNET
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -174,7 +174,7 @@ impl MulticastDataplaneClient {
         {
             Ok(Ok(clients)) => clients,
             Ok(Err(e)) => {
-                error!(
+                warn!(
                     log,
                     "failed to build DPD clients, continuing with empty \
                      client map";
@@ -183,7 +183,7 @@ impl MulticastDataplaneClient {
                 HashMap::new()
             }
             Err(_) => {
-                error!(
+                warn!(
                     log,
                     "timed out building DPD clients, continuing with empty \
                      client map";
@@ -275,7 +275,7 @@ impl MulticastDataplaneClient {
                     .into_inner())
             }
             Err(e) => {
-                error!(
+                warn!(
                     self.log,
                     "underlay create failed";
                     "underlay_ip" => %ip,
@@ -323,7 +323,7 @@ impl MulticastDataplaneClient {
                 Ok(response.into_inner().into_external_response()?)
             }
             Err(e) => {
-                error!(
+                warn!(
                     self.log,
                     "external create failed";
                     "external_ip" => %create.group_ip,
@@ -391,7 +391,7 @@ impl MulticastDataplaneClient {
                 }
             }
             Err(e) => {
-                error!(
+                warn!(
                     self.log,
                     "external update failed";
                     "external_ip" => %group_ip,
@@ -411,9 +411,14 @@ impl MulticastDataplaneClient {
 
     /// Apply multicast group configuration across switches (via DPD).
     ///
-    /// The `source_filter` contains the aggregated source filtering state from
-    /// all members. If any member wants "any source", switch-level filtering
-    /// is disabled.
+    /// # Arguments
+    ///
+    /// * `external_group`: Customer-visible group (overlay IP, VNI, identity).
+    /// * `underlay_group`: Underlay group derived from `external_group`
+    ///   (ff04::/64 address that DPD programs into the dataplane).
+    /// * `source_filter`: Aggregated source filtering state across all
+    ///   members. If any member requests "any source", switch-level
+    ///   filtering is disabled.
     pub(crate) async fn create_groups(
         &self,
         external_group: &ExternalMulticastGroup,
@@ -482,8 +487,9 @@ impl MulticastDataplaneClient {
                         .await?;
 
                     // TODO: `vlan_id` is `None` because egress VLAN tagging is not
-                    // yet supported. When egress support is added, this should
-                    // be populated from group configuration.
+                    // yet supported. See RFD 488 (§sect-external-mcast) for
+                    // the egress design. When egress support lands, this
+                    // should be populated from group configuration.
                     let external_entry = MulticastGroupCreateExternalEntry {
                         group_ip: external_group_ip,
                         external_forwarding: ExternalForwarding {
@@ -685,8 +691,9 @@ impl MulticastDataplaneClient {
                     // Prepare external update/create entries with pre-computed data.
                     //
                     // TODO: `vlan_id` is `None` because egress VLAN tagging is not
-                    // yet supported. When egress support is added, this should
-                    // be populated from group configuration.
+                    // yet supported. See RFD 488 (§sect-external-mcast) for
+                    // the egress design. When egress support lands, this
+                    // should be populated from group configuration.
                     let external_forwarding =
                         ExternalForwarding { vlan_id: None };
                     let internal_forwarding =
@@ -1190,10 +1197,7 @@ impl MulticastDataplaneClient {
     pub(crate) async fn fetch_backplane_map(
         &self,
     ) -> MulticastDataplaneResult<
-        std::collections::BTreeMap<
-            dpd_client::types::PortId,
-            dpd_client::types::BackplaneLink,
-        >,
+        BTreeMap<dpd_client::types::PortId, dpd_client::types::BackplaneLink>,
     > {
         let mut errors: Vec<(SwitchSlot, String)> = Vec::new();
         for (switch_slot, client) in self.switches_in_order() {
@@ -1206,11 +1210,10 @@ impl MulticastDataplaneClient {
 
             match client.backplane_map().await {
                 Ok(response) => {
-                    let backplane_map_raw = response.into_inner();
-
-                    // Convert HashMap<String, BackplaneLink> to BTreeMap<PortId, BackplaneLink>.
-                    // DPD returns string keys like "rear0", "rear1"; parse them to PortId.
-                    let backplane_map: std::collections::BTreeMap<_, _> = backplane_map_raw
+                    // DPD returns HashMap<String, BackplaneLink> with string
+                    // keys like "rear0", "rear1"; parse them to PortId.
+                    let backplane_map: BTreeMap<_, _> = response
+                        .into_inner()
                         .into_iter()
                         .filter_map(|(port_str, link)| {
                             match dpd_client::types::PortId::try_from(port_str.as_str()) {

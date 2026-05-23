@@ -55,7 +55,7 @@ use omicron_common::api::internal::shared::{
 use omicron_common::zpool_name::ZpoolName;
 use omicron_ddm_admin_client::Client as DdmAdminClient;
 use omicron_uuid_kinds::{
-    GenericUuid, InstanceUuid, MupdateOverrideUuid, PropolisUuid, SledUuid,
+    GenericUuid, MupdateOverrideUuid, PropolisUuid, SledUuid,
 };
 use oximeter_instruments::http::LatencyTracker;
 use oxnet::IpNet;
@@ -1040,54 +1040,39 @@ impl SledAgent {
             .map_err(|e| Error::Instance(e))
     }
 
-    /// Subscribe an instance's active VMM OPTE port to a multicast group.
+    /// Subscribe a VMM's OPTE port to a multicast group.
     ///
-    /// The dropshot handler resolves the path's `propolis_id` to an
-    /// `instance_id` before invoking this method. Dispatch then runs
-    /// under the instance manager's per-instance lock so OPTE port
-    /// mutation is serialized with other instance state changes.
+    /// Keyed by `propolis_id` rather than `instance_id` so the dispatch
+    /// is unambiguous during live migration (source and target VMMs for
+    /// the same instance can both be registered). Dispatch runs under
+    /// the instance manager's per-VMM lock so OPTE port mutation is
+    /// serialized with other state changes for the same VMM.
     pub async fn vmm_join_multicast_group(
         &self,
-        instance_id: InstanceUuid,
+        propolis_id: PropolisUuid,
         membership: &InstanceMulticastMembership,
     ) -> Result<(), Error> {
         self.inner
             .instances
-            .join_multicast_group_by_instance(instance_id, membership)
+            .join_multicast_group_by_vmm(propolis_id, membership)
             .await
             .map_err(|e| Error::Instance(e))
     }
 
-    /// Unsubscribe an instance's active VMM OPTE port from a multicast group.
+    /// Unsubscribe a VMM's OPTE port from a multicast group.
     ///
-    /// See [`Self::vmm_join_multicast_group`] for the resolution and
-    /// no-active-VMM semantics.
+    /// See [`Self::vmm_join_multicast_group`] for the migration-safety
+    /// and no-active-VMM semantics.
     pub async fn vmm_leave_multicast_group(
         &self,
-        instance_id: InstanceUuid,
+        propolis_id: PropolisUuid,
         membership: &InstanceMulticastMembership,
     ) -> Result<(), Error> {
         self.inner
             .instances
-            .leave_multicast_group_by_instance(instance_id, membership)
+            .leave_multicast_group_by_vmm(propolis_id, membership)
             .await
             .map_err(|e| Error::Instance(e))
-    }
-
-    /// Resolve a Propolis ID to its registered instance ID.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(None)` if no instance is registered with that Propolis ID.
-    pub async fn instance_id_for_propolis(
-        &self,
-        propolis_id: PropolisUuid,
-    ) -> Result<Option<InstanceUuid>, Error> {
-        self.inner
-            .instances
-            .instance_id_for_propolis(propolis_id)
-            .await
-            .map_err(Error::Instance)
     }
 
     /// Returns the state of the instance with the provided ID.

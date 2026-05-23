@@ -141,8 +141,8 @@ impl MulticastSledClient {
             );
             return Ok(());
         };
-        // A racing live migration may invalidate this propolis. The next
-        // reconciler pass converges against the new active VMM.
+        // A racing live migration may invalidate this propolis_id. The
+        // next reconciler pass converges against the new active VMM.
         let propolis_id = PropolisUuid::from_untyped_uuid(vmm.id);
 
         let client = self
@@ -327,8 +327,8 @@ impl MulticastSledClient {
             switch_ip,
         };
 
-        // Fan out per-sled convergence so a 32-sled rack doesn't pay
-        // N-sequential RPC round-trips. Each sled's RPC is independent,
+        // Fan out per-sled convergence so a large rack doesn't pay
+        // N sequential RPC round-trips. Each sled's RPC is independent,
         // we accumulate per-sled failures rather than fail-fast.
         let convergence_params = &convergence_params;
         let results = join_all(all_sleds.iter().map(|sled| async move {

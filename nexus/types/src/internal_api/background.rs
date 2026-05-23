@@ -173,7 +173,9 @@ pub struct MulticastGroupReconcilerStatus {
     /// step name in `skipped`).
     pub skipped: Vec<String>,
     /// Number of sleds whose DDM port mapping disagreed with inventory.
-    /// DDM wins (live state); a non-zero count surfaces inventory lag.
+    /// DDM wins (live state).
+    ///
+    /// A non-zero count surfaces inventory lag.
     pub ddm_inventory_drift: usize,
     /// Errors that occurred during reconciliation operations.
     pub errors: Vec<String>,

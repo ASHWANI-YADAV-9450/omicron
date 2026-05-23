@@ -164,9 +164,9 @@ type MemberPortKey = (PortId, LinkId);
 
 /// Sled-to-port mapping for a single reconciliation pass.
 ///
-/// `sled_to_ports` is the functional data we need. `ddm_inventory_drift` counts
-/// sleds whose DDM port mapping diverged from inventory during a pass and is
-/// reported for observability and (maybe) future signaling.
+/// `sled_to_ports` is the functional data we need. `ddm_inventory_drift`
+/// counts sleds whose DDM port mapping diverged from inventory during a
+/// pass and is reported for observability.
 ///
 /// TODO: A future change could use sustained drift to signal an inventory
 /// refresh.
@@ -189,7 +189,7 @@ pub(super) struct MemberReconcileCounts {
     /// "Joining" → "Left").
     pub(super) processed: usize,
     /// Number of sleds whose DDM port mapping diverged from inventory.
-    /// DDM wins (live state); a non-zero count surfaces inventory lag.
+    /// DDM wins (live state). A non-zero count surfaces inventory lag.
     pub(super) ddm_inventory_drift: usize,
 }
 
@@ -2403,13 +2403,13 @@ impl MulticastGroupReconciler {
 
     /// Build the reconciliation pass sled-to-port mapping.
     ///
-    /// Tries DDM peer topology first (live, authoritative for reachable
-    /// sleds) when a switch-zone client is available. Falls back to
-    /// inventory + DPD backplane validation when DDM is unavailable,
-    /// returns an empty result, or no switch-zone client could be built
-    /// this pass. The returned map is consumed by a single reconciler
-    /// pass and dropped afterward, so peer-state churn between passes
-    /// resolves on the next tick.
+    /// Primary source: DDM peer topology (live, authoritative for
+    /// reachable sleds). Falls back to inventory + DPD backplane
+    /// validation when DDM is unavailable, when DDM returns an empty
+    /// peer set, or when no switch-zone client could be built this pass.
+    ///
+    /// The map is rebuilt each pass, so peer-state changes between
+    /// passes resolve on the next tick.
     async fn build_sled_port_map(
         &self,
         opctx: &OpContext,
@@ -2666,7 +2666,7 @@ impl MulticastGroupReconciler {
     /// Joins active DDM peers (by IPv6 address) against the in-service
     /// sled list and parses each peer's `tfport<port_id>_<link>`
     /// interface name into a [`SwitchBackplanePort`]. Any DPD port
-    /// variant (rear, qsfp, ...) is supported; direction is derived
+    /// variant (rear, qsfp, ...) is supported. Direction is derived
     /// from the port kind. Parsed `PortId`s are cross-validated against
     /// the DPD backplane map: peers whose port is unknown to DPD are
     /// dropped, so the prefix shape (`tfport`) is just a tokenizer and
@@ -2871,7 +2871,7 @@ impl MulticastGroupReconciler {
 ///
 /// TODO: Egress (uplink) members are not yet implemented. They will
 /// not arrive via DDM peer discovery (which only covers intra-rack
-/// underlay members); see RFD 488 (§sect-external-mcast) for the
+/// underlay members). See RFD 488 (§sect-external-mcast) for the
 /// design and remaining work. See also the `TODO` in
 /// [`MulticastGroupReconciler::add_member_to_dataplane`].
 fn parse_ddm_if_name_to_port(if_name: &str) -> Option<SwitchBackplanePort> {

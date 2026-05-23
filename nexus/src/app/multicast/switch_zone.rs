@@ -44,7 +44,7 @@ use crate::app::switch_zone_targets;
 /// so this client's direct-to-MGD path is intentional and should be preserved
 /// by the migration.
 ///
-/// If a follow-on to omicron#10167 routes MRIB writes through
+/// If a follow-on to [omicron#10167] routes MRIB writes through
 /// sled-agent, the reconciler logic stays in Nexus and only the wire
 /// surface changes: Nexus would call a sled-agent endpoint that fronts
 /// MGD instead of MGD directly.
@@ -159,6 +159,13 @@ impl MulticastSwitchZoneClient {
     /// `mg-lower` watches the MRIB and automatically advertises the
     /// route via DDM to peer sleds. Short-circuits on the first switch
     /// failure as the reconciler retries the full set on the next pass.
+    ///
+    /// # Arguments
+    ///
+    /// * `group_ip`: Overlay multicast group address.
+    /// * `underlay_ip`: Underlay IPv6 address (ff04::/64) the route
+    ///   forwards to.
+    /// * `source`: SSM source for source-specific routes; `None` for ASM.
     pub(crate) async fn add_route(
         &self,
         group_ip: IpAddr,

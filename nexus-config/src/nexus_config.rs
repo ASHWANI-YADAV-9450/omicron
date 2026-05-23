@@ -945,11 +945,40 @@ pub struct MulticastGroupReconcilerConfig {
     )]
     #[serde_as(as = "DurationSeconds<u64>")]
     pub backplane_cache_ttl_secs: Duration,
+
+    /// Maximum number of groups to process concurrently per reconciler pass.
+    ///
+    /// Each slot may hold an in-flight `dpd_ensure` saga that the reconciler
+    /// awaits in the same pass. A wedged dependency holds a slot until the
+    /// saga unwinds, so this cap bounds the worst-case in-flight saga count.
+    #[serde(
+        default = "MulticastGroupReconcilerConfig::default_group_concurrency_limit"
+    )]
+    pub group_concurrency_limit: usize,
+
+    /// Maximum number of members to process concurrently per group.
+    ///
+    /// Members do not start sagas. Per-member work involves HTTP calls to
+    /// DPD and sled-agent. The default accounts for the outer
+    /// `group_concurrency_limit` multiplier, since peak in-flight
+    /// per-member futures is the product of the two limits.
+    #[serde(
+        default = "MulticastGroupReconcilerConfig::default_member_concurrency_limit"
+    )]
+    pub member_concurrency_limit: usize,
 }
 
 impl MulticastGroupReconcilerConfig {
     const fn default_backplane_cache_ttl_secs() -> Duration {
         Duration::from_secs(86400) // 24 hours
+    }
+
+    const fn default_group_concurrency_limit() -> usize {
+        16
+    }
+
+    const fn default_member_concurrency_limit() -> usize {
+        32
     }
 }
 
@@ -958,6 +987,8 @@ impl Default for MulticastGroupReconcilerConfig {
         Self {
             period_secs: Duration::from_secs(60),
             backplane_cache_ttl_secs: Self::default_backplane_cache_ttl_secs(),
+            group_concurrency_limit: Self::default_group_concurrency_limit(),
+            member_concurrency_limit: Self::default_member_concurrency_limit(),
         }
     }
 }
@@ -1588,6 +1619,8 @@ mod test {
                         multicast_reconciler: MulticastGroupReconcilerConfig {
                             period_secs: Duration::from_secs(60),
                             backplane_cache_ttl_secs: MulticastGroupReconcilerConfig::default_backplane_cache_ttl_secs(),
+                            group_concurrency_limit: MulticastGroupReconcilerConfig::default_group_concurrency_limit(),
+                            member_concurrency_limit: MulticastGroupReconcilerConfig::default_member_concurrency_limit(),
                         },
                         trust_quorum: TrustQuorumConfig {
                             period_secs: Duration::from_secs(60),

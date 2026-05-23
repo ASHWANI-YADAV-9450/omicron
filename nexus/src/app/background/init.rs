@@ -1102,6 +1102,8 @@ impl BackgroundTasksInitializer {
                 sagas.clone(),
                 args.multicast_enabled,
                 config.multicast_reconciler.backplane_cache_ttl_secs,
+                config.multicast_reconciler.group_concurrency_limit,
+                config.multicast_reconciler.member_concurrency_limit,
             )),
             opctx: opctx.child(BTreeMap::new()),
             // Wake the reconciler whenever the inventory loader publishes a

@@ -306,72 +306,50 @@ impl InstanceManager {
         rx.await?
     }
 
-    /// Subscribe an instance's active VMM OPTE port to a multicast group.
+    /// Subscribe a VMM's OPTE port to a multicast group.
     ///
-    /// The active Propolis ID is resolved inside the manager's run loop so
-    /// that the lookup and the OPTE dispatch are serialized with other
-    /// per-instance state changes.
-    pub async fn join_multicast_group_by_instance(
-        &self,
-        instance_id: InstanceUuid,
-        membership: &InstanceMulticastMembership,
-    ) -> Result<(), Error> {
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .tx
-            .send(InstanceManagerRequest::JoinMulticastGroupByInstance {
-                instance_id,
-                membership: membership.clone(),
-                tx,
-            })
-            .await
-            .map_err(|_| Error::FailedSendInstanceManagerClosed)?;
-
-        rx.await?
-    }
-
-    /// Unsubscribe an instance's active VMM OPTE port from a multicast group.
-    ///
-    /// The active Propolis ID is resolved inside the manager's run loop so
-    /// that the lookup and the OPTE dispatch are serialized with other
-    /// per-instance state changes.
-    pub async fn leave_multicast_group_by_instance(
-        &self,
-        instance_id: InstanceUuid,
-        membership: &InstanceMulticastMembership,
-    ) -> Result<(), Error> {
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .tx
-            .send(InstanceManagerRequest::LeaveMulticastGroupByInstance {
-                instance_id,
-                membership: membership.clone(),
-                tx,
-            })
-            .await
-            .map_err(|_| Error::FailedSendInstanceManagerClosed)?;
-
-        rx.await?
-    }
-
-    /// Resolve a Propolis ID to its registered instance ID.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(None)` if no instance is registered with that Propolis ID.
-    pub async fn instance_id_for_propolis(
+    /// Keyed by `propolis_id` rather than `instance_id` so the dispatch is
+    /// unambiguous during live migration, when source and target VMMs for
+    /// the same instance can both be registered.
+    pub async fn join_multicast_group_by_vmm(
         &self,
         propolis_id: PropolisUuid,
-    ) -> Result<Option<InstanceUuid>, Error> {
+        membership: &InstanceMulticastMembership,
+    ) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
         self.inner
             .tx
-            .send(InstanceManagerRequest::LookupInstanceForPropolis {
+            .send(InstanceManagerRequest::JoinMulticastGroupByVmm {
                 propolis_id,
+                membership: membership.clone(),
                 tx,
             })
             .await
             .map_err(|_| Error::FailedSendInstanceManagerClosed)?;
+
+        rx.await?
+    }
+
+    /// Unsubscribe a VMM's OPTE port from a multicast group.
+    ///
+    /// See [`Self::join_multicast_group_by_vmm`] for the serialization
+    /// and migration-safety properties.
+    pub async fn leave_multicast_group_by_vmm(
+        &self,
+        propolis_id: PropolisUuid,
+        membership: &InstanceMulticastMembership,
+    ) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .tx
+            .send(InstanceManagerRequest::LeaveMulticastGroupByVmm {
+                propolis_id,
+                membership: membership.clone(),
+                tx,
+            })
+            .await
+            .map_err(|_| Error::FailedSendInstanceManagerClosed)?;
+
         rx.await?
     }
 
@@ -516,19 +494,15 @@ enum InstanceManagerRequest {
     RefreshExternalIps {
         tx: oneshot::Sender<Result<(), Error>>,
     },
-    JoinMulticastGroupByInstance {
-        instance_id: InstanceUuid,
-        membership: InstanceMulticastMembership,
-        tx: oneshot::Sender<Result<(), Error>>,
-    },
-    LeaveMulticastGroupByInstance {
-        instance_id: InstanceUuid,
-        membership: InstanceMulticastMembership,
-        tx: oneshot::Sender<Result<(), Error>>,
-    },
-    LookupInstanceForPropolis {
+    JoinMulticastGroupByVmm {
         propolis_id: PropolisUuid,
-        tx: oneshot::Sender<Result<Option<InstanceUuid>, Error>>,
+        membership: InstanceMulticastMembership,
+        tx: oneshot::Sender<Result<(), Error>>,
+    },
+    LeaveMulticastGroupByVmm {
+        propolis_id: PropolisUuid,
+        membership: InstanceMulticastMembership,
+        tx: oneshot::Sender<Result<(), Error>>,
     },
     GetState {
         propolis_id: PropolisUuid,
@@ -668,14 +642,11 @@ impl InstanceManagerRunner {
                         Some(RefreshExternalIps { tx }) => {
                             self.refresh_external_ips(tx)
                         },
-                        Some(JoinMulticastGroupByInstance { instance_id, membership, tx }) => {
-                            self.join_multicast_group_by_instance(tx, instance_id, &membership)
+                        Some(JoinMulticastGroupByVmm { propolis_id, membership, tx }) => {
+                            self.join_multicast_group_by_vmm(tx, propolis_id, &membership)
                         }
-                        Some(LeaveMulticastGroupByInstance { instance_id, membership, tx }) => {
-                            self.leave_multicast_group_by_instance(tx, instance_id, &membership)
-                        }
-                        Some(LookupInstanceForPropolis { propolis_id, tx }) => {
-                            self.lookup_instance_for_propolis(tx, propolis_id)
+                        Some(LeaveMulticastGroupByVmm { propolis_id, membership, tx }) => {
+                            self.leave_multicast_group_by_vmm(tx, propolis_id, &membership)
                         }
                         Some(GetState { propolis_id, tx }) => {
                             // TODO(eliza): it could potentially be nice to
@@ -944,64 +915,42 @@ impl InstanceManagerRunner {
         Ok(())
     }
 
-    /// Resolve the active VMM for `instance_id` and forward a join to its
-    /// instance task. The lookup runs inside this dispatcher loop, so it is
-    /// serialized with `EnsureRegistered`, `EnsureUnregistered`, and other
-    /// state changes for the same instance. If no active VMM is registered
-    /// the call is a noop, then there is no OPTE port to update.
-    fn join_multicast_group_by_instance(
+    /// Forward a join to the VMM's instance task. The lookup runs inside
+    /// this dispatcher loop, so it is serialized with `EnsureRegistered`,
+    /// `EnsureUnregistered`, and other per-VMM state changes. If no VMM
+    /// is registered with this `propolis_id` the call is a noop, since
+    /// there is no OPTE port to update.
+    ///
+    /// `jobs` is keyed by `propolis_id`, so the lookup is unambiguous
+    /// even during live migration when source and target VMMs for the
+    /// same `instance_id` are both registered.
+    fn join_multicast_group_by_vmm(
         &self,
         tx: oneshot::Sender<Result<(), Error>>,
-        instance_id: InstanceUuid,
+        propolis_id: PropolisUuid,
         membership: &InstanceMulticastMembership,
     ) -> Result<(), Error> {
-        let Some(instance) = self.find_instance(instance_id) else {
+        let Some(instance) = self.jobs.get(&propolis_id) else {
             return tx.send(Ok(())).map_err(|_| Error::FailedSendClientClosed);
         };
         instance.join_multicast_group(tx, membership)?;
         Ok(())
     }
 
-    /// Resolve the active VMM for `instance_id` and forward a leave to its
-    /// instance task. See [`Self::join_multicast_group_by_instance`] for the
-    /// serialization and no-active-VMM behavior.
-    fn leave_multicast_group_by_instance(
+    /// Forward a leave to the VMM's instance task. See
+    /// [`Self::join_multicast_group_by_vmm`] for serialization and
+    /// no-active-VMM behavior.
+    fn leave_multicast_group_by_vmm(
         &self,
         tx: oneshot::Sender<Result<(), Error>>,
-        instance_id: InstanceUuid,
+        propolis_id: PropolisUuid,
         membership: &InstanceMulticastMembership,
     ) -> Result<(), Error> {
-        let Some(instance) = self.find_instance(instance_id) else {
+        let Some(instance) = self.jobs.get(&propolis_id) else {
             return tx.send(Ok(())).map_err(|_| Error::FailedSendClientClosed);
         };
         instance.leave_multicast_group(tx, membership)?;
         Ok(())
-    }
-
-    /// Locate the active VMM whose instance ID matches `instance_id`.
-    ///
-    /// The instance manager indexes by Propolis ID, so this is a linear
-    /// scan over the active jobs. The dispatcher serializes calls, so the
-    /// scan runs without any external lock contention.
-    fn find_instance(&self, instance_id: InstanceUuid) -> Option<&Instance> {
-        self.jobs.values().find(|i| i.id() == instance_id)
-    }
-
-    /// Look up the instance ID for a registered Propolis ID.
-    ///
-    /// Runs inside the dispatcher loop, so the lookup is serialized with
-    /// other per-instance state changes.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(None)` if no instance is registered with that Propolis ID.
-    fn lookup_instance_for_propolis(
-        &self,
-        tx: oneshot::Sender<Result<Option<InstanceUuid>, Error>>,
-        propolis_id: PropolisUuid,
-    ) -> Result<(), Error> {
-        let result = self.get_propolis(propolis_id).map(|i| i.id());
-        tx.send(Ok(result)).map_err(|_| Error::FailedSendClientClosed)
     }
 
     fn get_instance_state(

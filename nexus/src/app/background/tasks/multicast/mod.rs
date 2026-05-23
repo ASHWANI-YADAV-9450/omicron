@@ -129,12 +129,28 @@
 //! [`reconcile_active_groups`] can converge in one tick. The motivation
 //! is operator-visible latency: members see multicast settle within a
 //! single reconciler interval of joining, rather than waiting an
-//! additional tick for the saga's effects to be observed. The drain is
-//! bounded by the enclosing `buffer_unordered` concurrency, so multiple
-//! groups still progress in parallel.
+//! additional tick for the saga's effects to be observed.
+//!
+//! The drain is bounded by the enclosing `buffer_unordered` concurrency
+//! (one slot per in-flight saga), so multiple groups still progress in
+//! parallel. A saga failure propagates to that group's per-iteration
+//! result and is logged. The pass does not abort, and member / active
+//! reconciliation still runs for the groups that succeeded.
+//!
+//! Saga completion is unbounded. Steno retries transient errors
+//! indefinitely, so a wedged dependency holds a `buffer_unordered`
+//! slot until the saga unwinds. The `group_concurrency_limit` (see
+//! [`MulticastGroupReconcilerConfig`] for the default) caps concurrent
+//! slots, but a slow saga in the creating phase delays the start of
+//! [`reconcile_member_states`] and [`reconcile_active_groups`] for
+//! this tick.
+//!
+//! [`MulticastGroupReconcilerConfig`]: nexus_config::MulticastGroupReconcilerConfig
 //!
 //! This mirrors the `saga_run` + drain pattern used by
-//! [`instance_reincarnation`] and [`instance_updater`].
+//! [`instance_reincarnation`] and [`instance_updater`], but interleaves
+//! start-and-await per group inside `buffer_unordered` rather than
+//! batch-starting then batch-draining like those tasks do.
 //!
 //! ## Deletion Semantics: Groups vs Members
 //!
@@ -249,6 +265,8 @@ impl MulticastGroupReconciler {
         sagas: Arc<dyn StartSaga>,
         enabled: bool,
         backplane_cache_ttl: Duration,
+        group_concurrency_limit: usize,
+        member_concurrency_limit: usize,
     ) -> Self {
         Self {
             datastore,
@@ -256,8 +274,8 @@ impl MulticastGroupReconciler {
             sagas,
             backplane_map_cache: Arc::new(RwLock::new(None)),
             backplane_cache_ttl,
-            member_concurrency_limit: 100,
-            group_concurrency_limit: 100,
+            member_concurrency_limit,
+            group_concurrency_limit,
             enabled,
         }
     }

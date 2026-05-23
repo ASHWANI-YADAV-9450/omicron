@@ -700,19 +700,19 @@ impl MulticastGroupReconciler {
         }
 
         // TODO: Front port selection for egress (instance → external) is
-        // not yet implemented. See RFD 488 (§sect-external-mcast) for the
-        // design. Uplink members will use `Direction::External` and
-        // validate against DPD's QSFP topology rather than the
-        // `backplane_map` used for rear-port underlay members.
+        // not yet implemented. See RFD 488 (§sect-external-mcast) for
+        // the design (mcastd / PIM-SM).
 
         // Handle underlay group creation/linking (same logic as before)
         if !self.process_creating_group_inner(opctx, group).await? {
             return Ok(StateTransition::EntityGone);
         }
 
-        // Successfully started saga - the saga will handle state transition to "Active".
-        // We return NoChange because the reconciler shouldn't change the state;
-        // the saga applies external + underlay configuration via DPD.
+        // The blocking await above ensures the saga has finished
+        // applying external + underlay DPD configuration before we
+        // return. The reconciler does not write "Active" itself; the
+        // saga is the writer. `NoChange` here means this pass made no
+        // further state change beyond what the saga already committed.
         Ok(StateTransition::NoChange)
     }
 
@@ -861,6 +861,13 @@ impl MulticastGroupReconciler {
             }
         };
 
+        // Track whether DPD is in the desired state for this group, either
+        // because we just synced it or because it was already in sync. MRIB
+        // advertisement below is gated on this. Advertising via MGD/DDM
+        // while the switch dataplane state is stale would cause peer sleds
+        // to forward traffic to a switch that cannot deliver it.
+        let mut dpd_synced = false;
+
         let res = if needs_update {
             debug!(
                 opctx.log,
@@ -897,6 +904,8 @@ impl MulticastGroupReconciler {
                         "multicast_ip" => %group.multicast_ip
                     );
 
+                    dpd_synced = true;
+
                     // Propagate M2P/forwarding to member sleds after DPD
                     // sync to ensure OPTE state is also consistent.
                     if let Err(e) = sled_client
@@ -926,6 +935,9 @@ impl MulticastGroupReconciler {
                 }
             }
         } else {
+            // DPD was already in sync (no update needed).
+            dpd_synced = true;
+
             // Even when DPD is in sync, propagate M2P/forwarding to
             // member sleds to correct any sled-level drift.
             if let Err(e) =
@@ -945,16 +957,31 @@ impl MulticastGroupReconciler {
         // Reconcile MRIB routes based on whether the group has active
         // ("Joined") members. If all members are "Left", withdraw the DDM
         // advertisement so peer sleds stop sending traffic.
-        super::mrib::reconcile_group(
-            opctx,
-            &self.datastore,
-            switch_zone_client,
-            mrib_route_index,
-            group,
-            &source_filter,
-            underlay_group_id,
-        )
-        .await;
+        //
+        // Gate on `dpd_synced` so we never advertise via MGD/DDM while
+        // the switch DPD state is stale. Advertising peer sleds toward
+        // a switch that cannot deliver the traffic would just drop
+        // packets at the switch. We retry on the next reconciler pass
+        // once DPD is back in sync.
+        if dpd_synced {
+            super::mrib::reconcile_group(
+                opctx,
+                &self.datastore,
+                switch_zone_client,
+                mrib_route_index,
+                group,
+                &source_filter,
+                underlay_group_id,
+            )
+            .await;
+        } else {
+            debug!(
+                opctx.log,
+                "skipping MRIB reconcile: DPD update failed for this group";
+                "group_id" => %group.id(),
+                "multicast_ip" => %group.multicast_ip,
+            );
+        }
 
         res
     }
@@ -1046,7 +1073,7 @@ impl MulticastGroupReconciler {
         );
 
         // Block this pass on saga completion so subsequent reconciler
-        // steps observe "Active" within the same pass. See module-level
+        // steps observe "Active" within the same pass. See mod-level
         // "RPW Saga Coordination" for rationale.
         completion.await.context("multicast group transaction saga failed")?;
 

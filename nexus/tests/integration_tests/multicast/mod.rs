@@ -249,12 +249,12 @@ pub(crate) async fn activate_multicast_reconciler(
 /// Activate the multicast reconciler once, then poll `condition` until it
 /// holds (or `timeout` elapses).
 ///
-/// For tests that expect convergence in a single reconciler pass. We
-/// poll after the activation to absorb read-after-write visibility lag
+/// This is for tests that expect convergence in a single reconciler pass.
+/// We poll after the activation to absorb read-after-write visibility lag
 /// (DB commits, sled-agent state propagation), not to wait for further
-/// reconciler iterations. If `condition` only holds after multiple
-/// passes, the test author must orchestrate explicitly: activate per
-/// step and assert intermediate state between steps.
+/// reconciler iterations. If a `condition` only holds after multiple
+/// passes, the test writer should orchestrate explicitly, activating per
+/// step and asserting intermediate state in between steps.
 pub(crate) async fn activate_then_wait_for_condition<F, Fut, T, E>(
     lockstep_client: &ClientTestContext,
     condition: F,
@@ -378,8 +378,8 @@ pub(crate) async fn ensure_inventory_ready(
 pub(crate) async fn ensure_multicast_test_ready(
     cptestctx: &ControlPlaneTestContext,
 ) {
-    ensure_inventory_ready(cptestctx).await;
-    ensure_dpd_ready(cptestctx).await;
+    ops::join2(ensure_inventory_ready(cptestctx), ensure_dpd_ready(cptestctx))
+        .await;
 }
 
 /// Ensure DPD (switch infrastructure) is ready and responsive.
@@ -529,9 +529,9 @@ pub(crate) async fn wait_for_group_active(
 /// not to wait for further reconciler iterations.
 ///
 /// Tests that genuinely need multi-step convergence (e.g., recovery from
-/// an injected external failure) must orchestrate explicitly: drive each
+/// an injected external failure) must orchestrate explicitly, driving each
 /// step with `activate_multicast_reconciler` and assert the intermediate
-/// state between steps.
+/// state in between steps.
 pub(crate) async fn wait_for_member_state(
     cptestctx: &ControlPlaneTestContext,
     group_name: &str,
@@ -550,10 +550,13 @@ pub(crate) async fn wait_for_member_state(
     // don't gate those as failure-mode tests rely on being able to wait
     // on them with working DPD stopped.
     if expected_state == nexus_db_model::MulticastGroupMemberState::Joined {
-        nexus_test_utils::multicast::populate_ddm_peers(cptestctx).await;
-        ensure_dpd_ready(cptestctx).await;
         let instance_uuid = InstanceUuid::from_untyped_uuid(instance_id);
-        wait_for_instance_sled_assignment(cptestctx, &instance_uuid).await;
+        ops::join3(
+            nexus_test_utils::multicast::populate_ddm_peers(cptestctx),
+            ensure_dpd_ready(cptestctx),
+            wait_for_instance_sled_assignment(cptestctx, &instance_uuid),
+        )
+        .await;
     }
 
     // Drive one converging pass. This explicit activate guarantees a fresh
@@ -623,11 +626,15 @@ pub(crate) async fn wait_for_members_state(
         .collect();
 
     if !joined_instances.is_empty() {
-        nexus_test_utils::multicast::populate_ddm_peers(cptestctx).await;
-        ensure_dpd_ready(cptestctx).await;
-        for instance_uuid in &joined_instances {
-            wait_for_instance_sled_assignment(cptestctx, instance_uuid).await;
-        }
+        let assign_waits = joined_instances
+            .iter()
+            .map(|uuid| wait_for_instance_sled_assignment(cptestctx, uuid));
+        ops::join3(
+            nexus_test_utils::multicast::populate_ddm_peers(cptestctx),
+            ensure_dpd_ready(cptestctx),
+            ops::join_all(assign_waits),
+        )
+        .await;
     }
 
     activate_multicast_reconciler(lockstep_client).await;
@@ -1078,10 +1085,9 @@ pub(crate) async fn wait_for_member_count(
 
 /// Wait for a multicast group to be fully deleted (returns 404).
 ///
-/// Drives one reconciler activation, which runs `process_deleting_group_inner`
-/// end-to-end (M2P/forwarding clear, DPD removal, underlay delete, member
-/// delete, group row delete) for groups in "Deleting". Polling around the
-/// API check is only for read-after-write visibility.
+/// Drives one reconciler activation for groups in "Deleting" state and
+/// asserts the group is removed via the public list endpoint. Polling
+/// around the API check is only for read-after-write visibility.
 pub(crate) async fn wait_for_group_deleted(
     cptestctx: &ControlPlaneTestContext,
     group_name: &str,
@@ -1130,9 +1136,10 @@ pub(crate) async fn wait_for_group_deleted(
 
 /// Wait for a multicast group to be removed from DPD (dataplane).
 ///
-/// Drives one reconciler activation, which runs `process_deleting_group_inner`
-/// (DPD `remove_groups` by tag) for groups in "Deleting". Polling around the
-/// DPD GET is only for read-after-write visibility.
+/// Drives one reconciler activation and asserts the DPD multicast group
+/// GET returns 404 for the underlay IP (the dataplane cleanup that the
+/// "Deleting" → removal transition performs). Polling around the DPD
+/// GET is only for read-after-write visibility.
 pub(crate) async fn wait_for_group_deleted_from_dpd(
     cptestctx: &ControlPlaneTestContext,
     multicast_ip: std::net::IpAddr,
@@ -1182,8 +1189,11 @@ pub(crate) async fn instance_for_multicast_groups(
     // Ensure inventory and DPD are ready before creating instances with multicast groups
     // Inventory is needed for sled → switch port mapping, DPD for switch operations
     if !multicast_group_names.is_empty() {
-        ensure_inventory_ready(cptestctx).await;
-        ensure_dpd_ready(cptestctx).await;
+        ops::join2(
+            ensure_inventory_ready(cptestctx),
+            ensure_dpd_ready(cptestctx),
+        )
+        .await;
     }
 
     let client = &cptestctx.external_client;
@@ -1383,15 +1393,17 @@ pub(crate) async fn cleanup_instances(
 ///
 /// [`wait_for_member_state`] for "Joined" is satisfied as soon as the
 /// member is in "Joined", which can happen with the *pre-migration*
-/// `sled_id` still recorded if the reconciler has not yet re-observed
+/// `sled_id` still recorded if the reconciler has not yet (re-)observed
 /// the new active VMM.
-/// Tests that snapshot dataplane state immediately after migration must
-/// wait until the DB row reflects the new placement.
 ///
-/// Drives one reconciler activation. The members reconciler detects the
-/// `member.sled_id != live_vmm.sled_id` skew and runs `handle_sled_migration`
-/// inline (`members.rs:704-713`), so the row is settled by the time this
-/// returns. Polling around the read is only for read-after-write visibility.
+/// This tests that snapshot dataplane state after migration must wait
+/// until the DB row reflects the new placement.
+///
+/// Here, we drive one reconciler activation. The members reconciler
+/// detects the `member.sled_id != live_vmm.sled_id` skew and re-applies
+/// the member's dataplane configuration on the new sled inline, so the
+/// row is settled by the time this returns. Polling around the read is
+/// only for read-after-write visibility.
 pub(crate) async fn wait_for_member_sled_ids(
     cptestctx: &ControlPlaneTestContext,
     group_name: &str,
@@ -1453,10 +1465,10 @@ pub(crate) async fn wait_for_member_sled_ids(
 
 /// Migrate an instance to a specific target sled.
 ///
-/// No-op if the instance is already on `target_sled`. Otherwise drives
-/// the standard request-then-simulate-source-then-simulate-target sequence
-/// used by other integration tests, returning when the instance has
-/// reached `Running` on the target.
+/// Noop if the instance is already on `target_sled`. Otherwise drives
+/// the standard `request → simulate-source → simulate-target` sequence
+/// used by other integration tests, returning when the instance is
+/// "Running" on `target_sled`.
 pub(crate) async fn migrate_instance_to(
     cptestctx: &ControlPlaneTestContext,
     instance_id: InstanceUuid,
@@ -1654,8 +1666,8 @@ pub(crate) async fn multicast_group_attach_bulk(
     group_name: &str,
 ) {
     // Check inventory and DPD readiness once for all attachments
-    ensure_inventory_ready(cptestctx).await;
-    ensure_dpd_ready(cptestctx).await;
+    ops::join2(ensure_inventory_ready(cptestctx), ensure_dpd_ready(cptestctx))
+        .await;
 
     let attach_futures = instance_names.iter().map(|instance_name| {
         multicast_group_attach(
@@ -1742,7 +1754,7 @@ pub(crate) mod ops {
     }
 }
 
-/// Assert that *every* mgd in the fixture has an MRIB route for `group_ip`.
+/// Assert that *every* MGD in the fixture has an MRIB route for `group_ip`.
 ///
 /// Iterates every switch zone present in `cptestctx.mgd`, so multi-switch
 /// fixtures (`extra_sled_agents > 0`) catch a route that is programmed only
@@ -1781,7 +1793,7 @@ pub(crate) async fn assert_mrib_route_exists(
     .await;
 }
 
-/// Assert that *no* mgd in the fixture has an MRIB route for `group_ip`.
+/// Assert that *no* MGD in the fixture has an MRIB route for `group_ip`.
 pub(crate) async fn assert_mrib_route_absent(
     cptestctx: &nexus_test_utils::ControlPlaneTestContext<
         omicron_nexus::Server,
@@ -1816,7 +1828,8 @@ pub(crate) async fn assert_mrib_route_absent(
     .await;
 }
 
-/// Run `f` against every mgd client in the fixture, in `SwitchSlot` order.
+/// Run a function `f` against every MGD client in the fixture, in `SwitchSlot`
+/// order.
 async fn for_each_mgd<F, Fut>(
     cptestctx: &nexus_test_utils::ControlPlaneTestContext<
         omicron_nexus::Server,
@@ -1831,7 +1844,7 @@ async fn for_each_mgd<F, Fut>(
 {
     assert!(
         !cptestctx.mgd.is_empty(),
-        "multicast MRIB assertions require at least one mgd in the test \
+        "multicast MRIB assertions require at least one MGD in the test \
          fixture",
     );
     let switches: std::collections::BTreeMap<_, _> =
