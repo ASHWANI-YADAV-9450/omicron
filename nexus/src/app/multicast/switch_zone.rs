@@ -44,9 +44,10 @@ use crate::app::switch_zone_targets;
 /// so this client's direct-to-MGD path is intentional and should be preserved
 /// by the migration.
 ///
-/// If a future iteration tightens around  MRIB writes, the
-/// reconciler logic stays in Nexus and only the wire surface changes
-/// (Nexus calls a sled-agent endpoint that fronts MGD).
+/// If a follow-on to omicron#10167 routes MRIB writes through
+/// sled-agent, the reconciler logic stays in Nexus and only the wire
+/// surface changes: Nexus would call a sled-agent endpoint that fronts
+/// MGD instead of MGD directly.
 ///
 /// [`MulticastDataplaneClient`]: super::dataplane::MulticastDataplaneClient
 /// [omicron#10167]: https://github.com/oxidecomputer/omicron/issues/10167

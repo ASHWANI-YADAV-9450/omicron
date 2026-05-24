@@ -131,16 +131,11 @@ pub(crate) type MulticastDataplaneResult<T> = Result<T, Error>;
 /// This handles multicast group and member operations across all switches
 /// in the rack, with automatic error handling and rollback.
 ///
-/// TODO: Add `switch_port_uplinks` configuration to multicast groups for egress
-/// multicast traffic (instances → switches → external hosts).
-///
-/// Current implementation handles ingress (external → switches → instances)
-/// using rear ports with [`dpd_client::types::Direction::Underlay`]. For egress,
-/// we need:
-/// - Group-level uplink configuration (which front ports to use)
-/// - Uplink members with [`dpd_client::types::Direction::External`] added to
-///   underlay groups
-/// - Integration with existing `switch_ports_with_uplinks` for port discovery
+/// TODO: Egress (instance → external) is not yet supported. The current
+/// implementation only handles ingress (external → switches → instances)
+/// using rear ports with [`dpd_client::types::Direction::Underlay`]. See
+/// RFD 488 (§sect-external-mcast) for the egress design, which will use
+/// front-port uplink members with [`dpd_client::types::Direction::External`].
 pub(crate) struct MulticastDataplaneClient {
     dpd_clients: HashMap<SwitchSlot, dpd_client::Client>,
     log: Logger,

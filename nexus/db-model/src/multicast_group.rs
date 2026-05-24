@@ -66,7 +66,7 @@
 //!   the dataplane (e.g., instance stopping/stopped, explicit detach, delete)
 //!
 //! Migration note: during instance migration, membership is reconfigured in
-//! place—the reconciler removes configuration from the old sled and applies it
+//! place; the reconciler removes configuration from the old sled and applies it
 //! on the new sled without transitioning the member to "Left". In other words,
 //! migration is not considered leaving; the member generally remains "Joined"
 //! while its `sled_id` and dataplane configuration are updated.

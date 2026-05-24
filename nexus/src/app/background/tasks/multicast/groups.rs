@@ -699,15 +699,11 @@ impl MulticastGroupReconciler {
             }
         }
 
-        // TODO: Add front port selection for egress traffic (instances →
-        // external). When transitioning groups to Active, we need to identify
-        // and validate front ports against DPD's QSFP topology (similar to
-        // `backplane_map` validation for rear ports). These uplink members use
-        // `Direction::External` and follow a different lifecycle - added when
-        // first instance joins, removed when last instance leaves.
-        // Should integrate with `switch_ports_with_uplinks` or
-        // equivalent front port discovery mechanism, which would be
-        // configurable, and later learned (i.e., via `mcastd`/IGMP).
+        // TODO: Front port selection for egress (instance → external) is
+        // not yet implemented. See RFD 488 (§sect-external-mcast) for the
+        // design. Uplink members will use `Direction::External` and
+        // validate against DPD's QSFP topology rather than the
+        // `backplane_map` used for rear-port underlay members.
 
         // Handle underlay group creation/linking (same logic as before)
         if !self.process_creating_group_inner(opctx, group).await? {

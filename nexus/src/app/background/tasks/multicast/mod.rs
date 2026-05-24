@@ -20,7 +20,7 @@
 //! - Instance lifecycle (start/stop/migrate affecting group membership)
 //! - Network topology (sled-to-switch mappings, port configurations)
 //!
-//! ## Architecture: RPW +/- Sagas
+//! ## Architecture: RPW and Sagas
 //!
 //! **Sagas handle immediate operations:**
 //! - Instance lifecycle events (start/stop/delete)
@@ -99,7 +99,8 @@
 //! 4. **OPTE decapsulation** removes Geneve/IPv6/Ethernet outer headers on target sleds
 //! 5. **Instance delivery** of inner (guest-facing) packet to guest
 //!
-//! TODO: Other traffic flows like egress from instances will be documented separately.
+//! TODO: Egress (instance → external) is not yet supported. See RFD 488
+//! (§sect-external-mcast) for the design.
 //!
 //! ## Reconciliation Components
 //!
@@ -237,7 +238,7 @@ pub(crate) struct MulticastGroupReconciler {
     member_concurrency_limit: usize,
     /// Maximum number of groups to process concurrently.
     group_concurrency_limit: usize,
-    /// Whether multicast functionality is enabled (or not).
+    /// Whether multicast functionality is enabled.
     enabled: bool,
 }
 

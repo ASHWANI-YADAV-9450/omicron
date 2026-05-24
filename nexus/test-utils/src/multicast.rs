@@ -160,7 +160,7 @@ pub async fn populate_ddm_peers<N: NexusServer>(
 
 /// Clear every switch zone's `DdmInstance` peer table.
 ///
-/// Typically, use this in tests that exercise `fetch_sled_mapping_from_inventory`.
+/// Use in tests that exercise `fetch_sled_mapping_from_inventory`.
 ///
 /// The reconciler treats an empty DDM peer response as having "no live topology",
 /// which forces the inventory lookup production uses when DDM is genuinely

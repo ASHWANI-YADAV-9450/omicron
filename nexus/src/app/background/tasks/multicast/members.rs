@@ -54,7 +54,7 @@
 //! - **Extensible processing**: Support for different member types (designed for
 //!   future extension)
 //!
-//! ## Separation of Concerns: RPW +/- Sagas
+//! ## Separation of Concerns: RPW and Sagas
 //!
 //! **Sagas:**
 //! - Instance create/start → member "Joining" state
@@ -959,26 +959,6 @@ impl MulticastGroupReconciler {
                     "error" => %e
                 );
 
-                // TODO: Use DDM as the primary source of truth for sled→port
-                // mapping, with inventory as cross-validation.
-                //
-                // Currently we trust inventory (MGS/SP topology) for sled→port
-                // mapping. DDM (maghemite/ddmd) on switches has authoritative
-                // knowledge of which sleds are reachable on which ports.
-                //
-                // Future approach:
-                //   1. Query DDM for operational sled→port mapping
-                //      // TODO: Add GET /peers endpoint to ddm-admin-client
-                //      // returning Map<peer_addr, PeerInfo> where PeerInfo
-                //      // includes port/interface field (requires maghemite change)
-                //   2. Use DDM mapping as primary source for multicast routing
-                //   3. Cross-validate against inventory to detect mismatches
-                //   4. On mismatch: invalidate cache, log warning, potentially
-                //      trigger inventory reconciliation
-                //
-                // This catches cases where inventory is stale or a sled moved
-                // but inventory hasn't updated yet.
-
                 let updated = self
                     .datastore
                     .multicast_group_member_set_state_if_current(
@@ -1436,7 +1416,7 @@ impl MulticastGroupReconciler {
 
         // Propagate M2P mappings and forwarding entries to all sleds.
         //
-        // Athis point, the member is now "Joined" in the database, so propagate
+        // At this point, the member is now "Joined" in the database, so propagate
         // includes this sled in forwarding next-hops. If propagation or
         // subscribe fails below, the member remains "Joined" with incomplete
         // sled state. The reconciler's next pass converges via
@@ -1543,19 +1523,8 @@ impl MulticastGroupReconciler {
             );
         }
 
-        // TODO: Add uplink (front port) members for egress traffic through to
-        // Dendrite.
-        //
-        // When this is the first instance joining the group, we should also add
-        // uplink members with `Direction::External` for multicast egress
-        // traffic out of the rack.
-        // These uplink members follow a different lifecycle:
-        // - Added when first instance joins (check group member count)
-        // - Removed when last instance leaves (would be handled in
-        //   `remove_member_from_dataplane`)
-        //
-        // Uplink ports are probably going to be a group-level configuration
-        // added by external params.
+        // TODO: Uplink (front port) members for egress traffic are not yet
+        // added here. See RFD 488 (§sect-external-mcast) for the design.
 
         info!(
             opctx.log,
@@ -2144,7 +2113,7 @@ impl MulticastGroupReconciler {
             }
         };
 
-        // Only prune stale ports if we successfully resolved All "Joined" members.
+        // Only prune stale ports if we successfully resolved all "Joined" members.
         // If we could not compute active member ports or if some members failed
         // to resolve, avoid removing anything to prevent disrupting other members.
         // We'll still proceed to ensure adding expected ports for this member.
@@ -2688,27 +2657,6 @@ impl MulticastGroupReconciler {
         )
     }
 
-    /// Refresh the sled-to-switch-port mapping cache using inventory data.
-    ///
-    /// Maps each sled to its physical rear (backplane) port on the switch by:
-    /// 1. Getting sled's baseboard serial/part from the sled record
-    /// 2. Looking up the service processor (SP) in inventory for that baseboard
-    ///    (SP information is collected from MGS by the inventory collector)
-    /// 3. Using `sp.sp_slot` (cubby number) to determine the rear port identifier
-    /// 4. Creating `PortId::Rear(RearPort::try_from(format!("rear{sp_slot}")))`
-    ///
-    /// On the Dendrite side (switch's DPD daemon), a similar  mapping is performed:
-    ///
-    /// ```rust,ignore
-    /// // From dendrite/dpd/src/port_map.rs rev_ab_port_map()
-    /// for entry in SIDECAR_REV_AB_BACKPLANE_MAP.iter() {
-    ///     let port = PortId::Rear(RearPort::try_from(entry.cubby).unwrap());
-    ///     inner.insert(port, Connector::QSFP(entry.tofino_connector.into()));
-    /// }
-    /// ```
-    ///
-    /// Where `entry.cubby` is the physical cubby/slot number (same as our `sp_slot`),
-    /// and this maps it to a `PortId::Rear` that DPD can program on the Tofino ASIC.
     /// Fetch the sled-to-port mapping from DDM peer topology.
     ///
     /// DDM peers provide live sled-to-port mapping via the `if_name`
@@ -2921,10 +2869,11 @@ impl MulticastGroupReconciler {
 /// rejects any non-rear `PortId`. In production, a sled's only
 /// physical path to a switch is the rack backplane.
 ///
-/// TODO: Egress (uplink) members are not yet implemented. When they
-/// land, they will come from group-level configuration applied
-/// directly via DPD rather than from DDM peer discovery. See the
-/// `TODO` in [`MulticastGroupReconciler::add_member_to_dataplane`].
+/// TODO: Egress (uplink) members are not yet implemented. They will
+/// not arrive via DDM peer discovery (which only covers intra-rack
+/// underlay members); see RFD 488 (§sect-external-mcast) for the
+/// design and remaining work. See also the `TODO` in
+/// [`MulticastGroupReconciler::add_member_to_dataplane`].
 fn parse_ddm_if_name_to_port(if_name: &str) -> Option<SwitchBackplanePort> {
     use std::str::FromStr;
 
