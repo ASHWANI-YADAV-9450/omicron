@@ -663,3 +663,9 @@ impl SitrepGuardedResource for nexus_db_model::Alert {
     type GenerationColumn = schema::fm_sitrep::dsl::alert_generation;
     type MarkerIdColumn = schema::rendezvous_alert_created::dsl::alert_id;
 }
+
+impl SitrepGuardedResource for nexus_db_model::SupportBundle {
+    type GenerationColumn = schema::fm_sitrep::dsl::support_bundle_generation;
+    type MarkerIdColumn =
+        schema::rendezvous_support_bundle_created::dsl::support_bundle_id;
+}
