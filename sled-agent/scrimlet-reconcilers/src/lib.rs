@@ -48,6 +48,7 @@ mod mgd_reconciler;
 mod reconciler_task;
 mod status;
 mod switch_zone_slot;
+mod lldpd_reconciler;
 mod uplinkd_reconciler;
 
 pub use dpd_reconciler::DpdNatReconcilerStatusNatEntry;

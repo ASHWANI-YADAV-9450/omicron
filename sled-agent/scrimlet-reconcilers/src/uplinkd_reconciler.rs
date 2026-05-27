@@ -281,6 +281,8 @@ fn current_uplink_addresses(
                 .map(|value| match value? {
                     Value::AString(addr) => Ok(addr),
                     other => {
+                        // TODO-john don't bail here - treat as "needs to be
+                        // reconciled"
                         bail!(
                             "unexpected address value kind `{}` \
                              (expected `astring`)",
