@@ -1124,18 +1124,11 @@ impl super::Nexus {
         {
             if let (InstanceStateChangeError::SledAgent(inner), Some(vmm)) =
                 (&e, state.vmm())
+                && let Some(reason) = inner.vmm_failure_reason()
             {
-                if let Some(reason) = inner.vmm_failure_reason() {
-                    let _ = self
-                        .mark_vmm_failed(
-                            opctx,
-                            authz_instance,
-                            vmm,
-                            inner,
-                            reason,
-                        )
-                        .await;
-                }
+                let _ = self
+                    .mark_vmm_failed(opctx, authz_instance, vmm, inner, reason)
+                    .await;
             }
 
             return Err(e);
