@@ -10,16 +10,21 @@
 use crate::ScrimletReconcilersMode;
 use crate::reconciler_task::Reconciler;
 use crate::switch_zone_slot::ThisSledSwitchSlot;
+use anyhow::anyhow;
 use anyhow::bail;
 use scuffle::HasComposedPropertyGroups;
 use scuffle::Instance;
 use scuffle::Scf;
 use scuffle::Value;
+use scuffle::error::SingleValueError;
 use sled_agent_types::early_networking::RackNetworkConfig;
 use sled_agent_types::system_networking::SystemNetworkingConfig;
 use slog::Logger;
 use slog::info;
+use slog::warn;
+use slog_error_chain::InlineErrorChain;
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 // TODO-cleanup don't hardcode zone name?
@@ -34,6 +39,16 @@ pub enum LldpdReconcilerStatus {
     Reconciled {/* TODO fields */},
 }
 
+impl slog::KV for LldpdReconcilerStatus {
+    fn serialize(
+        &self,
+        record: &slog::Record<'_>,
+        serializer: &mut dyn slog::Serializer,
+    ) -> slog::Result {
+        todo!()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LldpdReconciler {
     switch_slot: ThisSledSwitchSlot,
@@ -41,7 +56,7 @@ pub(crate) struct LldpdReconciler {
 }
 
 impl Reconciler for LldpdReconciler {
-    type Status = u32; // TODO real status
+    type Status = LldpdReconcilerStatus;
 
     const LOGGER_COMPONENT_NAME: &'static str = "LldpdReconciler";
     const RE_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
@@ -49,7 +64,7 @@ impl Reconciler for LldpdReconciler {
     fn new(
         mode: ScrimletReconcilersMode,
         switch_slot: ThisSledSwitchSlot,
-        parent_log: &slog::Logger,
+        _parent_log: &slog::Logger,
     ) -> Self {
         let is_running_in_test_mode = match mode {
             ScrimletReconcilersMode::SwitchZone(_) => false,
@@ -148,6 +163,8 @@ fn do_reconciliation_blocking_impl(
 
     info!(log, "reading properties from running snapshot");
     let current_properties = current_port_configs(&instance, log)?;
+    let desired_properties = desired_port_configs(config, our_switch_slot);
+
     todo!()
 }
 
@@ -155,6 +172,11 @@ fn do_reconciliation_blocking_impl(
 struct DiffablePortConfig {
     status: Option<String>,
     chassis_id: Option<String>,
+    port_id: Option<String>,
+    port_description: Option<String>,
+    system_name: Option<String>,
+    system_description: Option<String>,
+    management_addrs: Vec<IpAddr>,
 }
 
 fn current_port_configs(
@@ -164,6 +186,8 @@ fn current_port_configs(
     let snapshot = instance
         .snapshot("running")?
         .ok_or_else(|| anyhow!("no running snapshot for lldpd"))?;
+
+    let mut port_configs = BTreeMap::new();
 
     for pg in snapshot.property_groups_composed()? {
         let pg = pg?;
@@ -177,6 +201,10 @@ fn current_port_configs(
         for (prop_name, destination) in [
             ("status", &mut config.status),
             ("chassis_id", &mut config.chassis_id),
+            ("port_id", &mut config.port_id),
+            ("port_description", &mut config.port_description),
+            ("system_name", &mut config.system_name),
+            ("system_description", &mut config.system_description),
         ] {
             let Some(prop) = pg.property(prop_name)? else {
                 continue;
@@ -185,10 +213,95 @@ fn current_port_configs(
                 Ok(Value::AString(value)) => {
                     *destination = Some(value);
                 }
-                Ok(other_value_type) => {
+                Ok(value) => {
+                    warn!(
+                        log,
+                        "ignoring unexpected SMF property value type";
+                        "property" => prop.fmri(),
+                        "type" => %value.kind(),
+                        "value" => %value.display_smf(),
+                    );
                 }
-                Err(_) => todo!(),
+                Err(SingleValueError::NoValues { .. }) => {
+                    warn!(
+                        log, "SMF property exists but has no values";
+                        "property" => prop.fmri(),
+                    );
+                }
+                Err(SingleValueError::MultipleValues { .. }) => {
+                    warn!(
+                        log,
+                        "ignoring SMF property with multiple values";
+                        "property" => prop.fmri(),
+                    );
+                }
+                Err(err @ SingleValueError::IterError(_)) => bail!(err),
             }
         }
+
+        if let Some(prop) = pg.property("management_addrs")? {
+            for value in prop.values()? {
+                match value? {
+                    Value::AString(value) => match value.parse::<IpAddr>() {
+                        Ok(ip) => {
+                            config.management_addrs.push(ip);
+                        }
+                        Err(err) => {
+                            warn!(
+                                log,
+                                "ignoring invalid SMF property value \
+                                 (expected IP address)";
+                                "property" => prop.fmri(),
+                                "value" => value,
+                                InlineErrorChain::new(&err),
+                            );
+                        }
+                    },
+                    other => {
+                        warn!(
+                            log,
+                            "ignoring unexpected SMF property value type";
+                            "property" => prop.fmri(),
+                            "type" => %other.kind(),
+                            "value" => %other.display_smf(),
+                        );
+                    }
+                }
+            }
+        }
+
+        port_configs.insert(pg.name().to_string(), config);
     }
+
+    Ok(port_configs)
+}
+
+fn desired_port_configs(
+    rack_config: &RackNetworkConfig,
+    our_switch_slot: ThisSledSwitchSlot,
+) -> BTreeMap<String, DiffablePortConfig> {
+    rack_config
+        .ports
+        .iter()
+        .filter(|port| port.switch == our_switch_slot)
+        .filter_map(|port_config| {
+            let config = port_config.lldp.as_ref()?;
+
+            let name = format!("port_{}", port_config.port);
+            let value = DiffablePortConfig {
+                status: Some(config.status.to_lldpd_smf_property().to_owned()),
+                chassis_id: config.chassis_id.clone(),
+                port_id: config.port_id.clone(),
+                port_description: config.port_description.clone(),
+                system_name: config.system_name.clone(),
+                system_description: config.system_description.clone(),
+                management_addrs: config
+                    .management_addrs
+                    .clone()
+                    .unwrap_or_default(),
+            };
+
+            Some((name, value))
+        })
+        .collect()
 }
