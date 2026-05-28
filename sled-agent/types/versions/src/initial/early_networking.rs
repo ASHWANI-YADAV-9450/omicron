@@ -190,6 +190,7 @@ pub struct UplinkAddressConfig {
 
 #[derive(
     Clone,
+    Copy,
     Debug,
     Default,
     Deserialize,
@@ -199,6 +200,7 @@ pub struct UplinkAddressConfig {
     Hash,
     JsonSchema,
 )]
+#[cfg_attr(any(test, feature = "testing"), derive(test_strategy::Arbitrary))]
 #[serde(rename_all = "snake_case")]
 /// To what extent should this port participate in LLDP
 pub enum LldpAdminStatus {
@@ -215,6 +217,7 @@ pub enum LldpAdminStatus {
 #[derive(
     Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, JsonSchema,
 )]
+#[cfg_attr(any(test, feature = "testing"), derive(test_strategy::Arbitrary))]
 pub struct LldpPortConfig {
     /// To what extent should this port participate in LLDP
     pub status: LldpAdminStatus,

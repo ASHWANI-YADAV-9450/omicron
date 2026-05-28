@@ -12,11 +12,18 @@ use crate::reconciler_task::Reconciler;
 use crate::switch_zone_slot::ThisSledSwitchSlot;
 use anyhow::anyhow;
 use anyhow::bail;
+use scuffle::AddPropertyGroupFlags;
+use scuffle::EditPropertyGroups;
 use scuffle::HasComposedPropertyGroups;
+use scuffle::HasDirectPropertyGroups;
 use scuffle::Instance;
+use scuffle::PropertyGroupType;
 use scuffle::Scf;
 use scuffle::Value;
+use scuffle::ValueKind;
+use scuffle::ValueRef;
 use scuffle::error::SingleValueError;
+use sled_agent_types::early_networking::LldpAdminStatus;
 use sled_agent_types::early_networking::RackNetworkConfig;
 use sled_agent_types::system_networking::SystemNetworkingConfig;
 use slog::Logger;
@@ -24,28 +31,52 @@ use slog::info;
 use slog::warn;
 use slog_error_chain::InlineErrorChain;
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 // TODO-cleanup don't hardcode zone name?
 const SWITCH_ZONE_NAME: &str = "oxz_switch";
+
+// SMF service/instance names
 const LLDPD_SERVICE_NAME: &str = "oxide/lldpd";
 const LLDPD_INSTANCE_NAME: &str = "default";
+
+// All the properties we set live underneath property groups named
+// `port_{port_name}`.
+const LLDPD_PORT_PG_PREFIX: &str = "port_";
+
+mod property_name {
+    pub(super) const STATUS: &str = "status";
+    pub(super) const CHASSIS_ID: &str = "chassis_id";
+    pub(super) const PORT_ID: &str = "port_id";
+    pub(super) const PORT_DESCRIPTION: &str = "port_description";
+    pub(super) const SYSTEM_NAME: &str = "system_name";
+    pub(super) const SYSTEM_DESCRIPTION: &str = "system_description";
+    pub(super) const MANAGEMENT_ADDRS: &str = "management_addrs";
+}
 
 #[derive(Debug, Clone)]
 pub enum LldpdReconcilerStatus {
     Failed(String),
     SkippedConfigUpToDate,
-    Reconciled {/* TODO fields */},
+    Reconciled { ports: BTreeMap<String, LldpAdminStatus> },
 }
 
 impl slog::KV for LldpdReconcilerStatus {
     fn serialize(
         &self,
-        record: &slog::Record<'_>,
+        _record: &slog::Record<'_>,
         serializer: &mut dyn slog::Serializer,
     ) -> slog::Result {
-        todo!()
+        match self {
+            LldpdReconcilerStatus::Failed(reason) => {
+                serializer.emit_str("lldpd".into(), reason)
+            }
+            LldpdReconcilerStatus::SkippedConfigUpToDate => serializer
+                .emit_str("lldpd".into(), "skipped: config up-to-date"),
+            LldpdReconcilerStatus::Reconciled { ports } => serializer
+                .emit_usize("lldpd-reconciled-ports".into(), ports.len()),
+        }
     }
 }
 
@@ -163,12 +194,79 @@ fn do_reconciliation_blocking_impl(
 
     info!(log, "reading properties from running snapshot");
     let current_properties = current_port_configs(&instance, log)?;
-    let desired_properties = desired_port_configs(config, our_switch_slot);
+    let (desired_properties, ports_by_status) =
+        desired_port_configs(config, our_switch_slot);
 
-    todo!()
+    // We could compute exact diffs to know exactly what properties need to be
+    // removed / added / changed, but we'd need to compute _two_ diffs:
+    //
+    // 1. Does the running snapshot match the desired config? If so, nothing to
+    //    do.
+    // 2. If not, we have to compute a diff against the current instance
+    //    properties, not the running snapshot - it's possible a previous
+    //    reconciliation attempt changed the instance properties but failed to
+    //    refresh, so this could be in any previous state.
+    //
+    // Instead, we do something simpler: if the running snapshot matches the
+    // desired config, we do nothing; otherwise, we apply the new config
+    // wholesale without computing a precise diff. `apply_config()` deletes all
+    // port property groups entirely, then creates only the ones described by
+    // `desired_properties`.
+    if current_properties == desired_properties {
+        Ok(LldpdReconcilerStatus::SkippedConfigUpToDate)
+    } else {
+        info!(log, "applying new configuration");
+        apply_config(&mut instance, &desired_properties)?;
+        Ok(LldpdReconcilerStatus::Reconciled { ports: ports_by_status })
+    }
 }
 
-#[derive(Debug, Clone, Default, daft::Diffable)]
+fn apply_config(
+    instance: &mut Instance<'_>,
+    ports: &BTreeMap<String, DiffablePortConfig>,
+) -> anyhow::Result<()> {
+    // Delete all preexisting `port_*` property groups.
+    let mut pgs_to_delete = Vec::new();
+    for pg in instance.property_groups_direct()? {
+        let pg = pg?;
+        if pg.name().starts_with(LLDPD_PORT_PG_PREFIX) {
+            pgs_to_delete.push(pg.name().to_owned());
+        }
+    }
+    for pg_name in pgs_to_delete {
+        instance.delete_property_group(&pg_name)?;
+    }
+
+    // Add new property groups for all desired ports.
+    for (pg_name, config) in ports {
+        let mut pg = instance.add_property_group(
+            pg_name,
+            PropertyGroupType::Application,
+            AddPropertyGroupFlags::Persistent,
+        )?;
+
+        let mut tx = pg.transaction()?.start()?;
+        for (field_name, field_value) in config.string_fields() {
+            if let Some(field_value) = field_value {
+                tx.property_new(field_name, ValueRef::AString(field_value))?;
+            }
+        }
+        if !config.management_addrs.is_empty() {
+            tx.property_new_multiple(
+                property_name::MANAGEMENT_ADDRS,
+                ValueKind::AString,
+                config.management_addrs.iter().map(|ip| ValueRef::AString(ip)),
+            )?;
+        }
+        tx.commit()?;
+    }
+
+    instance.smf_refresh()?;
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DiffablePortConfig {
     status: Option<String>,
     chassis_id: Option<String>,
@@ -176,7 +274,40 @@ struct DiffablePortConfig {
     port_description: Option<String>,
     system_name: Option<String>,
     system_description: Option<String>,
-    management_addrs: Vec<IpAddr>,
+    management_addrs: BTreeSet<String>,
+}
+
+impl DiffablePortConfig {
+    fn string_fields(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, Option<&str>)> {
+        [
+            (property_name::STATUS, self.status.as_deref()),
+            (property_name::CHASSIS_ID, self.chassis_id.as_deref()),
+            (property_name::PORT_ID, self.port_id.as_deref()),
+            (property_name::PORT_DESCRIPTION, self.port_description.as_deref()),
+            (property_name::SYSTEM_NAME, self.system_name.as_deref()),
+            (
+                property_name::SYSTEM_DESCRIPTION,
+                self.system_description.as_deref(),
+            ),
+        ]
+        .into_iter()
+    }
+
+    fn string_fields_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&'static str, &mut Option<String>)> {
+        [
+            (property_name::STATUS, &mut self.status),
+            (property_name::CHASSIS_ID, &mut self.chassis_id),
+            (property_name::PORT_ID, &mut self.port_id),
+            (property_name::PORT_DESCRIPTION, &mut self.port_description),
+            (property_name::SYSTEM_NAME, &mut self.system_name),
+            (property_name::SYSTEM_DESCRIPTION, &mut self.system_description),
+        ]
+        .into_iter()
+    }
 }
 
 fn current_port_configs(
@@ -193,19 +324,12 @@ fn current_port_configs(
         let pg = pg?;
 
         // skip property groups that we're not responsible for reconciling
-        if !pg.name().starts_with("port_") {
+        if !pg.name().starts_with(LLDPD_PORT_PG_PREFIX) {
             continue;
         }
 
         let mut config = DiffablePortConfig::default();
-        for (prop_name, destination) in [
-            ("status", &mut config.status),
-            ("chassis_id", &mut config.chassis_id),
-            ("port_id", &mut config.port_id),
-            ("port_description", &mut config.port_description),
-            ("system_name", &mut config.system_name),
-            ("system_description", &mut config.system_description),
-        ] {
+        for (prop_name, destination) in config.string_fields_mut() {
             let Some(prop) = pg.property(prop_name)? else {
                 continue;
             };
@@ -239,24 +363,12 @@ fn current_port_configs(
             }
         }
 
-        if let Some(prop) = pg.property("management_addrs")? {
+        if let Some(prop) = pg.property(property_name::MANAGEMENT_ADDRS)? {
             for value in prop.values()? {
                 match value? {
-                    Value::AString(value) => match value.parse::<IpAddr>() {
-                        Ok(ip) => {
-                            config.management_addrs.push(ip);
-                        }
-                        Err(err) => {
-                            warn!(
-                                log,
-                                "ignoring invalid SMF property value \
-                                 (expected IP address)";
-                                "property" => prop.fmri(),
-                                "value" => value,
-                                InlineErrorChain::new(&err),
-                            );
-                        }
-                    },
+                    Value::AString(value) => {
+                        config.management_addrs.insert(value);
+                    }
                     other => {
                         warn!(
                             log,
@@ -279,29 +391,40 @@ fn current_port_configs(
 fn desired_port_configs(
     rack_config: &RackNetworkConfig,
     our_switch_slot: ThisSledSwitchSlot,
-) -> BTreeMap<String, DiffablePortConfig> {
-    rack_config
-        .ports
-        .iter()
-        .filter(|port| port.switch == our_switch_slot)
-        .filter_map(|port_config| {
-            let config = port_config.lldp.as_ref()?;
+) -> (BTreeMap<String, DiffablePortConfig>, BTreeMap<String, LldpAdminStatus>) {
+    let mut desired_ports = BTreeMap::new();
+    let mut ports_by_status = BTreeMap::new();
 
-            let name = format!("port_{}", port_config.port);
-            let value = DiffablePortConfig {
-                status: Some(config.status.to_lldpd_smf_property().to_owned()),
-                chassis_id: config.chassis_id.clone(),
-                port_id: config.port_id.clone(),
-                port_description: config.port_description.clone(),
-                system_name: config.system_name.clone(),
-                system_description: config.system_description.clone(),
-                management_addrs: config
-                    .management_addrs
-                    .clone()
-                    .unwrap_or_default(),
-            };
+    for port_config in
+        rack_config.ports.iter().filter(|port| port.switch == our_switch_slot)
+    {
+        let Some(config) = port_config.lldp.as_ref() else {
+            continue;
+        };
 
-            Some((name, value))
-        })
-        .collect()
+        ports_by_status.insert(port_config.port.clone(), config.status);
+
+        let name = format!("{LLDPD_PORT_PG_PREFIX}{}", port_config.port);
+        let value = DiffablePortConfig {
+            status: Some(config.status.to_lldpd_smf_property().to_owned()),
+            chassis_id: config.chassis_id.clone(),
+            port_id: config.port_id.clone(),
+            port_description: config.port_description.clone(),
+            system_name: config.system_name.clone(),
+            system_description: config.system_description.clone(),
+            management_addrs: config
+                .management_addrs
+                .iter()
+                .flatten()
+                .map(|ip| ip.to_string())
+                .collect(),
+        };
+        desired_ports.insert(name, value);
+    }
+
+    (desired_ports, ports_by_status)
 }
+
+// TODO restrict to illumos
+#[cfg(all(test))]
+mod tests;

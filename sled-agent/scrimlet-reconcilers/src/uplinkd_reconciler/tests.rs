@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use crate::switch_zone_slot::ThisSledSwitchSlot;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use scuffle::AddPropertyGroupFlags;
@@ -20,8 +21,6 @@ use sled_agent_types::early_networking::SwitchSlot;
 use sled_agent_types::early_networking::UplinkAddressConfig;
 use std::collections::BTreeMap;
 use test_strategy::Arbitrary;
-
-use crate::switch_zone_slot::ThisSledSwitchSlot;
 
 // arbitrary port name
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Arbitrary)]
@@ -227,6 +226,8 @@ fn proptest_uplinkd_reconciliation() {
 
         assert_eq!(reconciled_config, expected_config);
     });
+
+    logctx.cleanup_successful();
 }
 
 // Abnormal reconciliation: Apply the expected _reconciled_ config to the
