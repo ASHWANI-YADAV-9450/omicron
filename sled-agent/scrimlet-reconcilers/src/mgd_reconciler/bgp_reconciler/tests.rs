@@ -3,10 +3,16 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::*;
+use proptest::collection::btree_map;
+use proptest::collection::vec;
+use proptest::prelude::Strategy;
+use proptest::prelude::any;
 use sled_agent_types::early_networking::LinkSpeed;
 use sled_agent_types::early_networking::MaxPathConfig;
 use sled_agent_types::early_networking::PortConfig;
 use sled_agent_types::early_networking::SwitchSlot;
+use std::collections::BTreeMap;
+use test_strategy::proptest;
 
 /// Build a minimal `BgpPeerConfig` with a numbered peer address.
 fn numbered_peer(asn: u32, addr: &str) -> BgpPeerConfig {
@@ -597,6 +603,129 @@ fn import_export_policies_carried_through() {
             assert_eq!(prefixes.len(), 1);
         }
         other => panic!("expected Allow, got {other:?}"),
+    }
+
+    logctx.cleanup_successful();
+}
+
+#[derive(Debug, Clone, test_strategy::Arbitrary)]
+struct TestInput {
+    asn: u32,
+
+    #[strategy(any::<BgpConfig>().prop_map(move |mut config| {
+        config.asn = #asn;
+        config
+    }))]
+    bgp_config: BgpConfig,
+
+    #[strategy(btree_map(
+        any::<String>(),
+        vec(any::<BgpPeerConfig>(), 1..=8).prop_map(move |mut peers| {
+            for p in &mut peers {
+                p.asn = #asn;
+            }
+            peers
+        }),
+        1..=4
+    ))]
+    bgp_peers: BTreeMap<String, Vec<BgpPeerConfig>>,
+}
+
+impl TestInput {
+    fn rack_network_config(&self) -> RackNetworkConfig {
+        let ports = self
+            .bgp_peers
+            .iter()
+            .map(|(port, peers)| {
+                port_config(SwitchSlot::Switch0, port, peers.clone())
+            })
+            .collect();
+        rack_config(ports, vec![self.bgp_config.clone()])
+    }
+
+    fn numbered_peers(
+        &self,
+        port: &str,
+    ) -> impl Iterator<Item = &BgpPeerConfig> {
+        self.bgp_peers.get(port).into_iter().flatten().filter(|peer| match peer
+            .addr
+        {
+            RouterPeerType::Unnumbered { .. } => false,
+            RouterPeerType::Numbered { .. } => true,
+        })
+    }
+
+    fn unnumbered_peers(
+        &self,
+        port: &str,
+    ) -> impl Iterator<Item = &BgpPeerConfig> {
+        self.bgp_peers.get(port).into_iter().flatten().filter(|peer| match peer
+            .addr
+        {
+            RouterPeerType::Unnumbered { .. } => true,
+            RouterPeerType::Numbered { .. } => false,
+        })
+    }
+}
+
+// Simple proptest to confirm our `Arbitrary` impl for `TestInput` produces
+// valid apply requests
+#[proptest]
+fn proptest_valid_input(input: TestInput) {
+    let logctx =
+        omicron_test_utils::dev::test_setup_log("proptest_valid_input");
+
+    match build_apply_request(
+        &input.rack_network_config(),
+        ThisSledSwitchSlot::TEST_FAKE,
+        &logctx.log,
+    ) {
+        BuildApplyRequestResult::Ok {
+            bgp_request,
+            fanout_request,
+            bad_peer_asns,
+        } => {
+            let MgdBgpApplyRequest {
+                asn,
+                checker,
+                originate,
+                peers,
+                shaper,
+                unnumbered_peers,
+            } = bgp_request;
+            assert_eq!(asn, input.asn);
+            assert_eq!(
+                checker.as_ref().map(|s| &s.code),
+                input.bgp_config.checker.as_ref()
+            );
+            assert_eq!(
+                shaper.as_ref().map(|s| &s.code),
+                input.bgp_config.shaper.as_ref()
+            );
+
+            // The mgd API types don't implement PartialEq, so for these vec /
+            // map types we only assert that the counts match.
+            assert_eq!(originate.len(), input.bgp_config.originate.len());
+            for port in input.bgp_peers.keys() {
+                assert_eq!(
+                    peers.get(port).map_or(0, |p| p.len()),
+                    input.numbered_peers(port).count()
+                );
+                assert_eq!(
+                    unnumbered_peers.get(port).map_or(0, |p| p.len()),
+                    input.unnumbered_peers(port).count()
+                );
+            }
+
+            let MgdBestpathFanoutRequest { fanout } = fanout_request;
+            assert_eq!(fanout, input.bgp_config.max_paths.as_nonzero_u8());
+
+            assert_eq!(bad_peer_asns, BTreeSet::new());
+        }
+        other @ (BuildApplyRequestResult::SkippedNoConfig
+        | BuildApplyRequestResult::SkippedInvalidConfig { .. }) => {
+            panic!("unexpected result: {other:?}")
+        }
     }
 
     logctx.cleanup_successful();
