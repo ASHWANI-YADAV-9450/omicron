@@ -311,6 +311,7 @@ mod complicated_arbitary_impls {
     use super::*;
     use crate::latest::early_networking::BgpConfig;
     use crate::latest::early_networking::ImportExportPolicy;
+    use oxnet::Ipv4Net;
     use proptest::prelude::*;
     use std::net::Ipv4Addr;
 
@@ -389,13 +390,13 @@ mod complicated_arbitary_impls {
                 V4 {
                     #[strategy(arb_unspecial_ipv4())]
                     ip: Ipv4Addr,
-                    #[strategy(0_u8..32)]
+                    #[strategy(32 - #ip.to_bits().trailing_zeros() as u8..=32)]
                     prefix: u8,
                 },
                 V6 {
                     #[strategy(arb_unspecial_ipv6())]
                     ip: Ipv6Addr,
-                    #[strategy(0_u8..128)]
+                    #[strategy(128 - #ip.to_bits().trailing_zeros() as u8..=128)]
                     prefix: u8,
                 },
             }
@@ -404,10 +405,26 @@ mod complicated_arbitary_impls {
                 .prop_map(|arb| {
                     let ipnet = match arb {
                         ValidIpNet::V4 { ip, prefix } => {
-                            IpNet::new(ip.into(), prefix).expect("valid prefix")
+                            let ipnet =
+                                Ipv4Net::new(ip, prefix).expect("valid prefix");
+                            IpNet::from(
+                                Ipv4Net::new(
+                                    ipnet.addr() & ipnet.mask_addr(),
+                                    prefix,
+                                )
+                                .expect("valid prefix"),
+                            )
                         }
                         ValidIpNet::V6 { ip, prefix } => {
-                            IpNet::new(ip.into(), prefix).expect("valid prefix")
+                            let ipnet =
+                                Ipv6Net::new(ip, prefix).expect("valid prefix");
+                            IpNet::from(
+                                Ipv6Net::new(
+                                    ipnet.addr() & ipnet.mask_addr(),
+                                    prefix,
+                                )
+                                .expect("valid prefix"),
+                            )
                         }
                     };
                     UplinkIpNet::try_from(ipnet)
@@ -466,6 +483,87 @@ mod complicated_arbitary_impls {
                     }
                 })
                 .boxed()
+        }
+    }
+
+    impl Arbitrary for BgpPeerConfig {
+        type Parameters = ();
+        type Strategy = BoxedStrategy<Self>;
+
+        fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
+            use proptest::collection::vec;
+
+            // Initial set of fields that are generated at random.
+            #[derive(Debug, Clone, test_strategy::Arbitrary)]
+            struct InitialFields {
+                asn: u32,
+                port: String,
+                addr: RouterPeerType,
+                hold_time: Option<u64>,
+                idle_hold_time: Option<u64>,
+                delay_open: Option<u64>,
+                connect_retry: Option<u64>,
+                remote_asn: Option<u32>,
+                min_ttl: Option<u8>,
+                #[strategy(prop_oneof![
+                    Just(None).boxed(),
+                    // Workaround for
+                    // https://github.com/oxidecomputer/maghemite/issues/765:
+                    // never generate a key > 80 bytes
+                    "[[:ascii:]]{0,80}".prop_map(Some).boxed(),
+                ])]
+                md5_auth_key: Option<String>,
+                multi_exit_discriminator: Option<u32>,
+                #[strategy(vec(any::<u32>(), 0..8))]
+                communities: Vec<u32>,
+                local_pref: Option<u32>,
+                enforce_first_as: bool,
+                allowed_import: ImportExportPolicy,
+                allowed_export: ImportExportPolicy,
+                vlan_id: Option<u16>,
+            }
+
+            fn arb_keepalive(
+                initial: &InitialFields,
+            ) -> BoxedStrategy<Option<u64>> {
+                let Some(hold_time) = initial.hold_time else {
+                    return Just(None).boxed();
+                };
+                prop_oneof![Just(None), (0..=hold_time).prop_map(Some),].boxed()
+            }
+
+            prop_compose! {
+                fn bgp_peer_config_strategy()(
+                    initial_fields in any::<InitialFields>(),
+                )(
+                    keepalive in arb_keepalive(&initial_fields),
+                    initial_fields in Just(initial_fields),
+                ) -> BgpPeerConfig {
+                    BgpPeerConfig {
+                        asn: initial_fields.asn,
+                        port: initial_fields.port,
+                        addr: initial_fields.addr,
+                        hold_time: initial_fields.hold_time,
+                        idle_hold_time: initial_fields.idle_hold_time,
+                        delay_open: initial_fields.delay_open,
+                        connect_retry: initial_fields.connect_retry,
+                        keepalive,
+                        remote_asn: initial_fields.remote_asn,
+                        min_ttl: initial_fields.min_ttl,
+                        md5_auth_key: initial_fields.md5_auth_key,
+                        multi_exit_discriminator: initial_fields
+                            .multi_exit_discriminator,
+                        communities: initial_fields.communities,
+                        local_pref: initial_fields.local_pref,
+                        enforce_first_as: initial_fields.enforce_first_as,
+                        allowed_import: initial_fields.allowed_import,
+                        allowed_export: initial_fields.allowed_export,
+                        vlan_id: initial_fields.vlan_id,
+                    }
+                }
+            }
+
+            bgp_peer_config_strategy().boxed()
         }
     }
 }

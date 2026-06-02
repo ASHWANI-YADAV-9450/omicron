@@ -444,7 +444,6 @@ impl From<PortConfig> for v20::PortConfig {
 #[derive(
     Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, JsonSchema,
 )]
-#[cfg_attr(any(test, feature = "testing"), derive(test_strategy::Arbitrary))]
 pub struct BgpPeerConfig {
     /// The autonomous system number of the router the peer belongs to.
     pub asn: u32,

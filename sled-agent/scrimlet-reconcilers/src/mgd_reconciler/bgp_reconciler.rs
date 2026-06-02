@@ -22,6 +22,8 @@ use mg_admin_client::types::JitterRange as MgdJitterRange;
 use mg_admin_client::types::ShaperSource as MgdShaperSource;
 use mg_admin_client::types::UnnumberedBgpPeerConfig as MgdUnnumberedBgpPeerConfig;
 use oxnet::IpNet;
+use oxnet::Ipv4Net;
+use oxnet::Ipv6Net;
 use rdb_types::Prefix as MgdPrefix;
 use rdb_types::Prefix4 as MgdPrefix4;
 use rdb_types::Prefix6 as MgdPrefix6;
@@ -37,6 +39,7 @@ use slog::error;
 use slog_error_chain::InlineErrorChain;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 
 // This is more of an implementation detail of the BGP implementation. It
 // defines the maximum time the peering engine will wait for external messages
@@ -344,8 +347,8 @@ fn build_numbered_config(
     addr: RouterPeerIpAddr,
 ) -> MgdBgpPeerConfig {
     MgdBgpPeerConfig {
-        name: format!("{addr}"),
-        host: format!("{addr}:179"),
+        name: addr.to_string(),
+        host: SocketAddr::new(addr.into(), 179).to_string(),
         hold_time: peer.hold_time.unwrap_or(BgpPeerConfig::DEFAULT_HOLD_TIME),
         idle_hold_time: peer
             .idle_hold_time
@@ -377,6 +380,20 @@ fn build_numbered_config(
     }
 }
 
+fn oxnet4_to_mgdprefix4(net: Ipv4Net) -> MgdPrefix4 {
+    MgdPrefix4 {
+        length: net.width(),
+        value: net.addr(),
+    }
+}
+
+fn oxnet6_to_mgdprefix6(net: Ipv6Net) -> MgdPrefix6 {
+    MgdPrefix6 {
+        length: net.width(),
+        value: net.addr(),
+    }
+}
+
 fn build_ipv4_unicast(peer: &BgpPeerConfig) -> MgdIpv4UnicastConfig {
     MgdIpv4UnicastConfig {
         nexthop: None,
@@ -387,10 +404,7 @@ fn build_ipv4_unicast(peer: &BgpPeerConfig) -> MgdIpv4UnicastConfig {
             ImportExportPolicy::Allow(list) => MgdImportExportPolicy4::Allow(
                 list.iter()
                     .filter_map(|x| match x {
-                        IpNet::V4(p) => Some(MgdPrefix4 {
-                            length: p.width(),
-                            value: p.addr(),
-                        }),
+                        IpNet::V4(p) => Some(oxnet4_to_mgdprefix4(*p)),
                         IpNet::V6(_) => None,
                     })
                     .collect(),
@@ -403,10 +417,7 @@ fn build_ipv4_unicast(peer: &BgpPeerConfig) -> MgdIpv4UnicastConfig {
             ImportExportPolicy::Allow(list) => MgdImportExportPolicy4::Allow(
                 list.iter()
                     .filter_map(|x| match x {
-                        IpNet::V4(p) => Some(MgdPrefix4 {
-                            length: p.width(),
-                            value: p.addr(),
-                        }),
+                        IpNet::V4(p) => Some(oxnet4_to_mgdprefix4(*p)),
                         IpNet::V6(_) => None,
                     })
                     .collect(),
@@ -425,10 +436,7 @@ fn build_ipv6_unicast(peer: &BgpPeerConfig) -> MgdIpv6UnicastConfig {
             ImportExportPolicy::Allow(list) => MgdImportExportPolicy6::Allow(
                 list.iter()
                     .filter_map(|x| match x {
-                        IpNet::V6(p) => Some(MgdPrefix6 {
-                            length: p.width(),
-                            value: p.addr(),
-                        }),
+                        IpNet::V6(p) => Some(oxnet6_to_mgdprefix6(*p)),
                         IpNet::V4(_) => None,
                     })
                     .collect(),
@@ -441,10 +449,7 @@ fn build_ipv6_unicast(peer: &BgpPeerConfig) -> MgdIpv6UnicastConfig {
             ImportExportPolicy::Allow(list) => MgdImportExportPolicy6::Allow(
                 list.iter()
                     .filter_map(|x| match x {
-                        IpNet::V6(p) => Some(MgdPrefix6 {
-                            length: p.width(),
-                            value: p.addr(),
-                        }),
+                        IpNet::V6(p) => Some(oxnet6_to_mgdprefix6(*p)),
                         IpNet::V4(_) => None,
                     })
                     .collect(),
