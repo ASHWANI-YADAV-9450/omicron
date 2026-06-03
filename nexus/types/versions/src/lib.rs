@@ -91,3 +91,5 @@ pub mod v2026_05_20_00;
 pub mod v2026_06_04_00;
 #[path = "external_jumbo_frames/mod.rs"]
 pub mod v2026_06_05_00;
+#[path = "add_system_ip_pool_apis/mod.rs"]
+pub mod v2026_06_05_01;
