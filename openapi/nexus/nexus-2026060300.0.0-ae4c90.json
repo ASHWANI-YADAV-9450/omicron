@@ -7,7 +7,7 @@
       "url": "https://oxide.computer",
       "email": "api@oxide.computer"
     },
-    "version": "2026052000.0.0"
+    "version": "2026060300.0.0"
   },
   "paths": {
     "/device/auth": {
@@ -30903,7 +30903,7 @@
               "type": {
                 "type": "string",
                 "enum": [
-                  "icmp"
+                  "icmp_v4"
                 ]
               },
               "value": {
@@ -30926,7 +30926,7 @@
               "type": {
                 "type": "string",
                 "enum": [
-                  "icmp6"
+                  "icmp_v6"
                 ]
               },
               "value": {

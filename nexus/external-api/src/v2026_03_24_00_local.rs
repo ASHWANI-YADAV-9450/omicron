@@ -42,7 +42,7 @@ impl From<VpcFirewallRuleProtocol> for external::VpcFirewallRuleProtocol {
         match p {
             VpcFirewallRuleProtocol::Tcp => Self::Tcp,
             VpcFirewallRuleProtocol::Udp => Self::Udp,
-            VpcFirewallRuleProtocol::Icmp(v) => Self::Icmp(v),
+            VpcFirewallRuleProtocol::Icmp(v) => Self::IcmpV4(v),
         }
     }
 }
@@ -83,10 +83,10 @@ impl TryFrom<external::VpcFirewallRuleFilter> for VpcFirewallRuleFilter {
                         external::VpcFirewallRuleProtocol::Udp => {
                             Ok(VpcFirewallRuleProtocol::Udp)
                         }
-                        external::VpcFirewallRuleProtocol::Icmp(v) => {
+                        external::VpcFirewallRuleProtocol::IcmpV4(v) => {
                             Ok(VpcFirewallRuleProtocol::Icmp(v))
                         }
-                        external::VpcFirewallRuleProtocol::Icmp6(_) => {
+                        external::VpcFirewallRuleProtocol::IcmpV6(_) => {
                             Err(Error::invalid_value(
                                 "vpc_firewall_rule_protocol",
                                 format!(

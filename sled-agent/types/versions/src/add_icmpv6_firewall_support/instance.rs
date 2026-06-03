@@ -29,6 +29,22 @@ use crate::v18::attached_subnet::AttachedSubnet;
 use crate::v29;
 use crate::v29::instance::VmmSpec;
 
+/// The protocols that may be specified in a firewall rule's filter.
+//
+// This is frozen at the `ADD_ICMPV6_FIREWALL_SUPPORT` representation, which
+// serializes ICMP protocols as `icmp` and `icmp6`. It is a local copy rather
+// than `external::VpcFirewallRuleProtocol` so that later renames of that type
+// (to `icmp_v4`/`icmp_v6`) do not change this version's wire format.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", content = "value")]
+pub enum VpcFirewallRuleProtocol {
+    Tcp,
+    Udp,
+    Icmp(Option<external::VpcFirewallIcmpFilter>),
+    Icmp6(Option<external::VpcFirewallIcmpFilter>),
+}
+
 /// VPC firewall rule after object name resolution has been performed by Nexus.
 //
 // This version supports `Icmp6` in the protocol filter, added in
@@ -40,7 +56,7 @@ pub struct ResolvedVpcFirewallRule {
     pub targets: Vec<NetworkInterface>,
     pub filter_hosts: Option<HashSet<HostIdentifier>>,
     pub filter_ports: Option<Vec<external::L4PortRange>>,
-    pub filter_protocols: Option<Vec<external::VpcFirewallRuleProtocol>>,
+    pub filter_protocols: Option<Vec<VpcFirewallRuleProtocol>>,
     pub action: external::VpcFirewallRuleAction,
     pub priority: external::VpcFirewallRulePriority,
 }
@@ -57,13 +73,13 @@ impl From<v10::instance::ResolvedVpcFirewallRule> for ResolvedVpcFirewallRule {
                 ps.into_iter()
                     .map(|p| match p {
                         v10::instance::VpcFirewallRuleProtocol::Tcp => {
-                            external::VpcFirewallRuleProtocol::Tcp
+                            VpcFirewallRuleProtocol::Tcp
                         }
                         v10::instance::VpcFirewallRuleProtocol::Udp => {
-                            external::VpcFirewallRuleProtocol::Udp
+                            VpcFirewallRuleProtocol::Udp
                         }
                         v10::instance::VpcFirewallRuleProtocol::Icmp(f) => {
-                            external::VpcFirewallRuleProtocol::Icmp(f)
+                            VpcFirewallRuleProtocol::Icmp(f)
                         }
                     })
                     .collect()
