@@ -371,7 +371,7 @@ pub struct BgpConfig {
     pub max_paths: MaxPathConfig,
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Serialize)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Serialize, daft::Diffable)]
 #[cfg_attr(any(test, feature = "testing"), derive(test_strategy::Arbitrary))]
 pub struct MaxPathConfig(
     #[cfg_attr(
@@ -395,6 +395,17 @@ impl MaxPathConfig {
         }
 
         Ok(Self(v))
+    }
+
+    pub fn new_saturating(v: NonZeroU8) -> Self {
+        let mut v = v.get();
+        // We know v >= Self::MIN because it's from a NonZeroU8. explicitly
+        // document that via an assertion.
+        assert!(v >= Self::MIN);
+        if v > Self::MAX {
+            v = Self::MAX;
+        }
+        Self(v)
     }
 
     pub fn as_u8(&self) -> u8 {

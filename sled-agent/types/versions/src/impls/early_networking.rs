@@ -408,22 +408,16 @@ mod complicated_arbitary_impls {
                             let ipnet =
                                 Ipv4Net::new(ip, prefix).expect("valid prefix");
                             IpNet::from(
-                                Ipv4Net::new(
-                                    ipnet.addr() & ipnet.mask_addr(),
-                                    prefix,
-                                )
-                                .expect("valid prefix"),
+                                Ipv4Net::new(ipnet.prefix(), prefix)
+                                    .expect("valid prefix"),
                             )
                         }
                         ValidIpNet::V6 { ip, prefix } => {
                             let ipnet =
                                 Ipv6Net::new(ip, prefix).expect("valid prefix");
                             IpNet::from(
-                                Ipv6Net::new(
-                                    ipnet.addr() & ipnet.mask_addr(),
-                                    prefix,
-                                )
-                                .expect("valid prefix"),
+                                Ipv6Net::new(ipnet.prefix(), prefix)
+                                    .expect("valid prefix"),
                             )
                         }
                     };
@@ -441,18 +435,38 @@ mod complicated_arbitary_impls {
         fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
             use proptest::collection::vec;
 
+            // mgd will reject shaper / checker source that isn't a valid Rhai
+            // program with `open()` and `update()` functions, but we're not
+            // going to try to generate arbitrary Rhai source. Instead, generate
+            // a valid (empty) Rhai program prefixed by an arbitrary comment (so
+            // we can still test _changes_ to this source).
+            fn make_rhai_checker_shaper(comment: RhaiComment) -> String {
+                format!(
+                    "// {}\n\
+                    fn open(a, b, c) {{}}\n\
+                    fn update(a, b, c) {{}}\n\
+                ",
+                    comment.comment
+                )
+            }
+            #[derive(Debug, Clone, test_strategy::Arbitrary)]
+            struct RhaiComment {
+                #[strategy("[0-9a-zA-Z]{0,16}")]
+                comment: String,
+            }
+
             (
                 any::<u32>(),
                 vec(any::<UplinkIpNet>(), 0..8),
-                any::<Option<String>>(),
-                any::<Option<String>>(),
+                any::<Option<RhaiComment>>(),
+                any::<Option<RhaiComment>>(),
                 any::<MaxPathConfig>(),
             )
                 .prop_map(|(asn, originate, shaper, checker, max_paths)| Self {
                     asn,
                     originate: originate.into_iter().map(From::from).collect(),
-                    shaper,
-                    checker,
+                    shaper: shaper.map(make_rhai_checker_shaper),
+                    checker: checker.map(make_rhai_checker_shaper),
                     max_paths,
                 })
                 .boxed()

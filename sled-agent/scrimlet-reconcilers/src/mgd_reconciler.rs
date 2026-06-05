@@ -16,8 +16,8 @@ use std::time::Duration;
 mod bgp_reconciler;
 mod static_route_reconciler;
 
-pub use bgp_reconciler::MgdBgpReconcilerApplyResult;
 pub use bgp_reconciler::MgdBgpReconcilerStatus;
+pub use bgp_reconciler::MgdBgpReconcilerStatusOpCount;
 pub use static_route_reconciler::MgdStaticRouteReconcilerStatus;
 
 #[derive(Debug, Clone)]
