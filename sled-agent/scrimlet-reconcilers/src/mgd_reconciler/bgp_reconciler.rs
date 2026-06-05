@@ -290,6 +290,7 @@ async fn apply_plan(
     plan: ReconciliationPlan<'_>,
     log: &Logger,
 ) -> MgdBgpReconcilerStatus {
+    eprintln!("{plan:#?}");
     let ReconciliationPlan {
         set_max_paths,
         routers_to_delete,
@@ -357,12 +358,25 @@ async fn apply_plan(
     // `notfound_to_none()` - if we try to delete something that's already gone,
     // that's fine. (E.g., we start by deleting the routers - that may or may
     // not delete all the associated objects in that same ASN.)
-    for asn in routers_to_delete {
+    for (asn, ip) in numbered_peers_to_delete {
+        let peer = ip.to_string();
         record_count!(
-            notfound_to_none(client.delete_router(asn).await),
-            routers_deleted,
-            format!("failed to delete router for asn {asn}"),
+            notfound_to_none(client.delete_neighbor(asn, &peer).await),
+            numbered_peers_deleted,
+            format!("failed to delete numbered peer {ip} for asn {asn}"),
         );
+    }
+    for (asn, iface) in unnumbered_peers_to_delete {
+        record_count!(
+            notfound_to_none(
+                client.delete_unnumbered_neighbor_v2(asn, &iface).await
+            ),
+            unnumbered_peers_deleted,
+            format!("failed to delete unnumbered peer {iface} for asn {asn}"),
+        );
+    }
+    for asn in routers_to_delete {
+        let error_count = status_builder.errors.len();
         record_count!(
             notfound_to_none(client.delete_origin4(asn).await),
             origin4_deleted,
@@ -383,6 +397,23 @@ async fn apply_plan(
             checkers_deleted,
             format!("failed to delete checker for asn {asn}"),
         );
+
+        // mgd bug workaround: deleting a router doesn't clean up all its
+        // children, so we should only delete the router if we've successfully
+        // deleted all the children ourself first.
+        // <https://github.com/oxidecomputer/maghemite/issues/783>
+        if status_builder.errors.len() == error_count {
+            record_count!(
+                notfound_to_none(client.delete_router(asn).await),
+                routers_deleted,
+                format!("failed to delete router for asn {asn}"),
+            );
+        } else {
+            status_builder.errors.push(format!(
+                "skipped attempting to delete router \
+                 with asn {asn} due to prior deletion errors"
+            ));
+        }
     }
     for asn in shapers_to_delete {
         record_count!(
@@ -396,21 +427,6 @@ async fn apply_plan(
             notfound_to_none(client.delete_checker(asn).await),
             checkers_deleted,
             format!("failed to delete checker for asn {asn}"),
-        );
-    }
-    for (asn, ip) in numbered_peers_to_delete {
-        let peer = ip.to_string();
-        record_count!(
-            notfound_to_none(client.delete_neighbor(asn, &peer).await),
-            numbered_peers_deleted,
-            format!("failed to delete numbered peer {ip} for asn {asn}"),
-        );
-    }
-    for (asn, iface) in unnumbered_peers_to_delete {
-        record_count!(
-            notfound_to_none(client.delete_neighbor(asn, &iface).await),
-            unnumbered_peers_deleted,
-            format!("failed to delete unnumbered peer {iface} for asn {asn}"),
         );
     }
 
@@ -621,6 +637,7 @@ async fn apply_plan(
     }
 }
 
+#[derive(Debug)]
 struct ReconciliationPlan<'a> {
     // If `Some(_)`, we need to update the (global) max_paths value.
     set_max_paths: Option<MaxPathConfig>,
@@ -691,10 +708,8 @@ impl<'a> ReconciliationPlan<'a> {
         let routers_to_delete =
             routers.removed.keys().copied().copied().collect::<BTreeSet<_>>();
 
-        // For the other router-level "to delete" fields, filter out any that
-        // are already covered by `routers_to_delete`. We don't need to do this
-        // for originate{4,6}, because we'll update those to the empty set if
-        // all origination prefixes have been removed for a given router.
+        // For "to delete" checkers and shapers, filter out any that are already
+        // covered by `routers_to_delete`.
         let shapers_to_delete = shapers
             .removed
             .keys()
@@ -709,6 +724,47 @@ impl<'a> ReconciliationPlan<'a> {
             .copied()
             .filter(|asn| !routers_to_delete.contains(&asn))
             .collect();
+
+        // Peers are _not_ filtered out; we need the ID of the peer to delete
+        // it. (Deleting the router _should_ do this, but currently doesn't:
+        // https://github.com/oxidecomputer/maghemite/issues/783.)
+        let mut numbered_peers_to_delete = numbered_peers
+            .removed
+            .iter()
+            .map(|(addr, config)| (config.asn, addr.ip()))
+            .collect::<BTreeSet<_>>();
+        let mut unnumbered_peers_to_delete = unnumbered_peers
+            .removed
+            .iter()
+            .map(|(interface, config)| (config.common.asn, interface.as_str()))
+            .collect::<BTreeSet<_>>();
+
+        // For peers, our diff is keyed by the peer identifier (IP or
+        // interface). But peers live under a router in MGD, so we have to
+        // check: if the ASN changed, we need to treat the change as a "delete /
+        // create" instead of as an "update".
+        let mut numbered_peers_to_create = numbered_peers.added.clone();
+        let mut numbered_peers_to_update = BTreeMap::new();
+        for (key, leaf) in numbered_peers.modified() {
+            if leaf.before.asn != leaf.after.asn {
+                numbered_peers_to_delete.insert((leaf.before.asn, key.ip()));
+                numbered_peers_to_create.insert(key, leaf.after);
+            } else {
+                numbered_peers_to_update.insert(*key, leaf.after);
+            }
+        }
+
+        let mut unnumbered_peers_to_create = unnumbered_peers.added.clone();
+        let mut unnumbered_peers_to_update = BTreeMap::new();
+        for (key, leaf) in unnumbered_peers.modified() {
+            if leaf.before.common.asn != leaf.after.common.asn {
+                unnumbered_peers_to_delete
+                    .insert((leaf.before.common.asn, key.as_str()));
+                unnumbered_peers_to_create.insert(key, leaf.after);
+            } else {
+                unnumbered_peers_to_update.insert(key.as_str(), leaf.after);
+            }
+        }
 
         Self {
             set_max_paths,
@@ -745,29 +801,13 @@ impl<'a> ReconciliationPlan<'a> {
                 .collect(),
             checkers_to_create: checkers.added,
 
-            numbered_peers_to_delete: numbered_peers
-                .removed
-                .iter()
-                .map(|(addr, config)| (config.asn, addr.ip()))
-                .collect(),
-            numbered_peers_to_update: numbered_peers
-                .modified()
-                .map(|(key, leaf)| (*key, leaf.after))
-                .collect(),
-            numbered_peers_to_create: numbered_peers.added,
+            numbered_peers_to_delete,
+            numbered_peers_to_update,
+            numbered_peers_to_create,
 
-            unnumbered_peers_to_delete: unnumbered_peers
-                .removed
-                .iter()
-                .map(|(interface, config)| {
-                    (config.common.asn, interface.as_str())
-                })
-                .collect(),
-            unnumbered_peers_to_update: unnumbered_peers
-                .modified()
-                .map(|(key, leaf)| (key.as_str(), leaf.after))
-                .collect(),
-            unnumbered_peers_to_create: unnumbered_peers.added,
+            unnumbered_peers_to_delete,
+            unnumbered_peers_to_update,
+            unnumbered_peers_to_create,
         }
     }
 }

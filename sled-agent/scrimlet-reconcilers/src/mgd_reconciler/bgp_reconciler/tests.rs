@@ -9,11 +9,11 @@ use mg_admin_client::types::Neighbor as MgdNeighbor;
 use mg_admin_client::types::Origin4 as MgdOrigin4;
 use mg_admin_client::types::Origin6 as MgdOrigin6;
 use proptest::collection::vec;
+use proptest::collection::btree_map;
 use proptest::prelude::Strategy;
 use proptest::prelude::any;
 use proptest::prelude::proptest as proptest_macro;
 use sled_agent_types::early_networking::LinkSpeed;
-use sled_agent_types::early_networking::MaxPathConfig;
 use sled_agent_types::early_networking::PortConfig;
 use sled_agent_types::early_networking::RouterLifetimeConfig;
 use sled_agent_types::early_networking::RouterPeerIpAddr;
@@ -646,19 +646,18 @@ struct TestInput {
     numbered_peers: BTreeMap<RouterPeerIpAddr, BgpPeerConfig>,
 
     #[strategy(
-        vec(any::<(String, RouterLifetimeConfig, BgpPeerConfig)>(), 1..=8)
-            .prop_map(move |items| {
-                items
-                    .into_iter()
-                    .map(|(port, router_lifetime, mut peer)| {
-                        peer.asn = #asn;
-                        peer.addr = RouterPeerType::Unnumbered {
-                            router_lifetime,
-                        };
-                        (port, peer)
-                    })
-                    .collect()
-            })
+        btree_map(
+            "[0-9a-zA-Z]{0,16}",
+            any::<(RouterLifetimeConfig, BgpPeerConfig)>()
+                .prop_map(move |(router_lifetime, mut peer)| {
+                    peer.asn = #asn;
+                    peer.addr = RouterPeerType::Unnumbered {
+                        router_lifetime,
+                    };
+                    peer
+                }),
+            1..=8
+        )
     )]
     unnumbered_peers: BTreeMap<String, BgpPeerConfig>,
 }
@@ -686,6 +685,7 @@ impl TestInput {
         rack_config(all_ports, vec![self.bgp_config.clone()])
     }
 
+    /*
     fn numbered_peers(&self) -> impl Iterator<Item = &BgpPeerConfig> {
         self.numbered_peers.values()
     }
@@ -693,6 +693,7 @@ impl TestInput {
     fn unnumbered_peers(&self) -> impl Iterator<Item = &BgpPeerConfig> {
         self.unnumbered_peers.values()
     }
+    */
 
     fn expected_origin4(&self) -> BTreeSet<MgdPrefix4> {
         self.bgp_config

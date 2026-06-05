@@ -444,8 +444,7 @@ mod complicated_arbitary_impls {
                 format!(
                     "// {}\n\
                     fn open(a, b, c) {{}}\n\
-                    fn update(a, b, c) {{}}\n\
-                ",
+                    fn update(a, b, c) {{}}",
                     comment.comment
                 )
             }
@@ -511,6 +510,7 @@ mod complicated_arbitary_impls {
             #[derive(Debug, Clone, test_strategy::Arbitrary)]
             struct InitialFields {
                 asn: u32,
+                #[strategy("[[:print:]]{0,16}")]
                 port: String,
                 addr: RouterPeerType,
                 hold_time: Option<u64>,
@@ -524,7 +524,7 @@ mod complicated_arbitary_impls {
                     // Workaround for
                     // https://github.com/oxidecomputer/maghemite/issues/765:
                     // never generate a key > 80 bytes
-                    "[[:ascii:]]{0,80}".prop_map(Some).boxed(),
+                    "[[:print:]]{0,80}".prop_map(Some).boxed(),
                 ])]
                 md5_auth_key: Option<String>,
                 multi_exit_discriminator: Option<u32>,
